@@ -102,10 +102,10 @@ export class QueueManager extends EventEmitter {
             this.pendingResults.set(id, { resolve, reject, timer, submittedAt: Date.now() });
 
             if (this.waitingPollers.length > 0) {
-                let pollerIdx: number;
+                let pollerIdx = -1;
                 if (task.targetWorkerId) {
                     pollerIdx = this.waitingPollers.findIndex(p => p.workerId === task.targetWorkerId);
-                } else {
+                } else if (task.targetPid == null) {
                     pollerIdx = this.waitingPollers.findIndex(p => !p.workerId);
                     if (pollerIdx < 0) pollerIdx = 0;
                 }
@@ -127,8 +127,8 @@ export class QueueManager extends EventEmitter {
         return new Promise<Task | null>((resolve) => {
             if (this.taskQueue.length > 0) {
                 const idx = workerId
-                    ? this.taskQueue.findIndex(t => !t.targetWorkerId || t.targetWorkerId === workerId)
-                    : this.taskQueue.findIndex(t => !t.targetWorkerId);
+                    ? this.taskQueue.findIndex(t => t.targetWorkerId === workerId || (!t.targetWorkerId && t.targetPid == null))
+                    : this.taskQueue.findIndex(t => !t.targetWorkerId && t.targetPid == null);
 
                 if (idx >= 0) {
                     const task = this.taskQueue.splice(idx, 1)[0];

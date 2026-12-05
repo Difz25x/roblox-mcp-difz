@@ -1128,7 +1128,7 @@ function normalizeToolArguments(rawArgs: any): Record<string, any> {
 
     for (const key of Object.keys(rawArgs)) {
         const val = rawArgs[key];
-        const snakeKey = key.replace(/([A-Z])/g, '_$1').toLowerCase();
+        const snakeKey = key.replace(/([A-Z])/g, '_$1').toLowerCase().replace(/^_/, '');
         if (snakeKey !== key && args[snakeKey] === undefined) {
             args[snakeKey] = val;
         }
@@ -1176,6 +1176,7 @@ function normalizeToolArguments(rawArgs: any): Record<string, any> {
         if (!args.remote_path) args.remote_path = remoteCandidate;
         if (!args.remote) args.remote = remoteCandidate;
         if (!args.path) args.path = remoteCandidate;
+        if (!args.remote_paths) args.remote_paths = [remoteCandidate];
     }
     const remoteArgs = args.arguments !== undefined ? args.arguments : args.args;
     if (remoteArgs !== undefined) {
@@ -1185,11 +1186,24 @@ function normalizeToolArguments(rawArgs: any): Record<string, any> {
 
     const propMapCandidate = args.property_map || args.properties || args.props || args.map;
     if (propMapCandidate !== undefined) {
-        const serialized = typeof propMapCandidate === 'object' ? JSON.stringify(propMapCandidate) : String(propMapCandidate);
-        if (!args.property_map) args.property_map = serialized;
-        if (!args.properties) args.properties = serialized;
-        if (!args.props) args.props = serialized;
+        if (Array.isArray(propMapCandidate)) {
+            if (!args.property_list) args.property_list = propMapCandidate;
+        } else {
+            const serialized = typeof propMapCandidate === 'object' ? JSON.stringify(propMapCandidate) : String(propMapCandidate);
+            if (!args.property_map) args.property_map = serialized;
+            if (!args.properties) args.properties = serialized;
+            if (!args.props) args.props = serialized;
+        }
     }
+    const funcCandidate = args.function_ref || args.function_path || args.closure_path;
+    if (funcCandidate && typeof funcCandidate === 'string') {
+        if (!args.function_ref) args.function_ref = funcCandidate;
+        if (!args.function_path) args.function_path = funcCandidate;
+        if (!args.closure_path) args.closure_path = funcCandidate;
+    }
+    if (args.file_path && !args.path) args.path = args.file_path;
+    if (args.path_a && !args.instance_a) args.instance_a = args.path_a;
+    if (args.path_b && !args.instance_b) args.instance_b = args.path_b;
     const propNameCandidate = args.property_name || args.property || args.prop;
     if (propNameCandidate && typeof propNameCandidate === 'string') {
         if (!args.property_name) args.property_name = propNameCandidate;
@@ -1228,10 +1242,11 @@ function normalizeToolArguments(rawArgs: any): Record<string, any> {
         if (!args.key_code) args.key_code = keyCandidate;
         if (!args.key) args.key = keyCandidate;
     }
-    const textCandidate = args.text || args.message || args.msg;
+    const textCandidate = args.text || args.message_text || args.message || args.msg;
     if (textCandidate && typeof textCandidate === 'string') {
         if (!args.text) args.text = textCandidate;
         if (!args.message) args.message = textCandidate;
+        if (!args.message_text) args.message_text = textCandidate;
     }
 
     const workerCandidate = args.workerId || args.worker_id || args.sessionId || args.session_id || args.worker || args.session;

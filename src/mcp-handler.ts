@@ -37,6 +37,8 @@ interface SessionManager {
 interface TransportControl {
     getMode(): 'auto' | 'ws' | 'stream';
     setMode(m: 'auto' | 'ws' | 'stream'): void;
+    isAutoexecute?: () => boolean;
+    setAutoexecute?: (v: boolean) => void;
 }
 
 interface ProcessManager {
@@ -334,6 +336,10 @@ class McpHandler {
 
             const taskName = LUA_TASK_NAME_MAP[name] || name;
 
+            if (name === 'set-autoexecute' && this.transportControl?.setAutoexecute && args?.enabled !== undefined) {
+                this.transportControl.setAutoexecute(!!args.enabled);
+            }
+
             if (resolvedWorkerId) {
                 const result = await this.queue.submitTask(taskName, args || {}, { workerId: resolvedWorkerId, timeoutMs });
                 const elapsed = Date.now() - startTime;
@@ -350,7 +356,9 @@ class McpHandler {
             }
 
             if (targetPid !== undefined) {
-                const result = await this.queue.submitTask(taskName, args || {}, { targetPid, timeoutMs });
+                const pidMatch = this.sessions.getByPid ? this.sessions.getByPid(targetPid) : undefined;
+                const taskOpts = pidMatch ? { workerId: pidMatch.workerId, targetPid, timeoutMs } : { targetPid, timeoutMs };
+                const result = await this.queue.submitTask(taskName, args || {}, taskOpts);
                 const elapsed = Date.now() - startTime;
                 debugManager.endToolResult(debugEventId, result, elapsed);
                 return {
@@ -359,7 +367,7 @@ class McpHandler {
                             type: 'text',
                             text: typeof result === 'string' ? result : JSON.stringify(result, null, 2),
                         }],
-                        meta: { executionTimeMs: elapsed, tool: name, targetPid },
+                        meta: { executionTimeMs: elapsed, tool: name, targetPid, workerId: pidMatch?.workerId },
                     },
                 };
             }
@@ -743,7 +751,7 @@ class McpHandler {
                 result: {
                     description: 'Dumps game metadata, remotes, and player data in one shot.',
                     messages: [
-                        { role: 'user', content: { type: 'text', text: 'Call the tools: get_game_metadata, dump_workspace_players, and dump_remote_events. Synthesize a report on the current game state and active players.' } }
+                        { role: 'user', content: { type: 'text', text: 'Call the tools: get-metadata, get-players, and list-remotes. Synthesize a report on the current game state and active players.' } }
                     ]
                 }
             };
@@ -753,7 +761,7 @@ class McpHandler {
                 result: {
                     description: 'Inspect game network remotes and workspace scripts to evaluate security integrity.',
                     messages: [
-                        { role: 'user', content: { type: 'text', text: 'Call dump_remote_events to inspect active network endpoints. Review parameters and event handlers to verify that game network interactions are appropriately validated.' } }
+                        { role: 'user', content: { type: 'text', text: 'Call list-remotes to inspect active network endpoints. Review parameters and event handlers to verify that game network interactions are appropriately validated.' } }
                     ]
                 }
             };

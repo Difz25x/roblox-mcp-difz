@@ -121,14 +121,14 @@ async function loadProcesses() {
         container.innerHTML = list.map(p => `
             <tr>
                 <td style="font-family:var(--font-mono); font-weight:600; color:#fff;">${p.pid}</td>
-                <td>${p.windowTitle || p.name || 'Roblox Window'}</td>
+                <td>${escapeHtml(p.windowTitle || p.name || 'Roblox Window')}</td>
                 <td>
                     <span class="badge-state ${p.status === 'connected' ? 'connected' : 'standby'}">
                         ${p.status === 'connected' ? 'Connected' : 'Standby'}
                     </span>
                 </td>
                 <td style="font-family:var(--font-mono);">${p.memoryMB ? p.memoryMB + ' MB' : 'N/A'}</td>
-                <td style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted);">${p.transport ? p.transport.toUpperCase() : 'AUTO'}</td>
+                <td style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted);">${p.transport ? escapeHtml(p.transport.toUpperCase()) : 'AUTO'}</td>
                 <td style="text-align:right;">
                     <div style="display:inline-flex; gap:6px;">
                         <button class="btn btn-sm" onclick="captureWindowScreenshot(${p.pid})">Screenshot</button>
@@ -198,7 +198,7 @@ async function captureWindowScreenshot(pid) {
 
         if (stage && frame && payload.image) {
             frame.innerHTML = `<img src="${payload.image}" alt="Screenshot for PID ${pid}" style="max-width:100%; height:auto; display:block;">`;
-            if (meta) meta.innerText = `PID ${pid} &bull; ${new Date().toLocaleTimeString()}`;
+            if (meta) meta.innerText = `PID ${pid} • ${new Date().toLocaleTimeString()}`;
             stage.classList.add('open');
             stage.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
             notify('Screenshot ready');
@@ -465,7 +465,7 @@ async function executeTool(name) {
             let val = inp.value.trim();
             if (val === 'true') val = true;
             else if (val === 'false') val = false;
-            else if (/^\d+$/.test(val) && props[k].type === 'number') val = parseInt(val, 10);
+            else if (/^-?\d+(\.\d+)?$/.test(val) && props[k].type === 'number') val = Number(val);
             else if (val.startsWith('{') || val.startsWith('[')) {
                 try { val = JSON.parse(val); } catch {}
             }

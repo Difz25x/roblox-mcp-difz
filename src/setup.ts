@@ -5,9 +5,21 @@ const { execSync } = require('child_process');
 const readline = require('readline');
 const { installSkillToTarget } = require('./skill-installer');
 
+const os = require('os');
 const HOME = process.env.USERPROFILE || process.env.HOME || '';
 const CWD = process.cwd();
-const MCP_PORT = parseInt(process.env.MCP_PORT!, 10) || 28429;
+const MCP_PORT = (() => {
+    const envVal = parseInt(process.env.MCP_PORT!, 10);
+    if (!isNaN(envVal) && envVal > 0 && envVal <= 65535) return envVal;
+    try {
+        const cfgPath = path.join(os.homedir(), '.roblox-mcp', 'config.json');
+        if (fs.existsSync(cfgPath)) {
+            const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+            if (cfg.port && !isNaN(cfg.port) && cfg.port > 0 && cfg.port <= 65535) return cfg.port;
+        }
+    } catch {}
+    return 28429;
+})();
 
 function normPath(p: string): string {
     return p.replace(/\\/g, '/');

@@ -2,12 +2,22 @@
 
 const PKG = require('../package.json');
 const { spawn, spawnSync } = require('child_process');
+const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
 import * as readline from 'readline';
+
+const IS_STDIO = process.argv.slice(2)[0] === 'stdio';
+if (IS_STDIO) {
+    process.env.MCP_STDIO = '1';
+    console.log = (...args: any[]) => console.error(...args);
+    console.info = (...args: any[]) => console.error(...args);
+    console.warn = (...args: any[]) => console.error(...args);
+    console.clear = () => {};
+}
 
 const { DiscoveryServer, getDiscoveryPort } = require('./discovery-server');
 
@@ -80,8 +90,8 @@ function getPort(): number {
     return DEFAULT_PORT;
 }
 
-function hideCursor(): void { process.stdout.write('\x1b[?25l'); }
-function showCursor(): void { process.stdout.write('\x1b[?25h'); }
+function hideCursor(): void { if (!IS_STDIO && process.stdout.isTTY) process.stdout.write('\x1b[?25l'); }
+function showCursor(): void { if (!IS_STDIO && process.stdout.isTTY) process.stdout.write('\x1b[?25h'); }
 
 function printBanner(port: number, toolsCount: number, wsCount: number, pid: number, discoveryPort?: number): void {
     console.log(`  \x1b[1;36mRoblox MCP\x1b[0m \x1b[2mv${PKG.version}\x1b[0m`);
@@ -244,11 +254,20 @@ function fetchLatestVersion(): Promise<string | null> {
             headers: { 'Accept': 'application/json' },
             timeout: 8000,
         }, (res: any) => {
+            if (res.statusCode !== 200) {
+                res.resume();
+                resolve(null);
+                return;
+            }
             let data = '';
             res.on('data', (chunk: string) => { data += chunk; });
             res.on('end', () => {
-                try { resolve(JSON.parse(data).version || null); }
-                catch { resolve(null); }
+                try {
+                    const ver = JSON.parse(data).version;
+                    resolve(typeof ver === 'string' && ver.trim() ? ver.trim() : null);
+                } catch {
+                    resolve(null);
+                }
             });
         });
         req.on('error', () => resolve(null));
@@ -256,10 +275,42 @@ function fetchLatestVersion(): Promise<string | null> {
     });
 }
 
+function compareSemver(a: string, b: string): number {
+    const parse = (v: string) => v.replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
+    const pa = parse(a);
+    const pb = parse(b);
+    for (let i = 0; i < 3; i++) {
+        const diff = (pa[i] || 0) - (pb[i] || 0);
+        if (diff !== 0) return diff > 0 ? 1 : -1;
+    }
+    return 0;
+}
+
+function runShellCommand(command: string, args: string[], options: Record<string, any> = {}): any {
+    if (process.platform === 'win32') {
+        const quote = (q: string) => /^[A-Za-z0-9_./:=@-]+$/.test(q) ? q : `"${q.replace(/(["\\])/g, '\\$1')}"`;
+        const cmdStr = [command, ...args].map(quote).join(' ');
+        return spawnSync('cmd.exe', ['/d', '/s', '/c', cmdStr], { windowsHide: true, ...options });
+    }
+    return spawnSync(command, args, { windowsHide: true, ...options });
+}
+
 function isGitWorkingTree(): boolean {
     try {
         const repoRoot = path.resolve(__dirname, '..');
         return fs.existsSync(path.join(repoRoot, '.git')) && fs.existsSync(path.join(repoRoot, 'package.json'));
+    } catch {
+        return false;
+    }
+}
+
+function isGlobalBinLinkedToRepo(repoRoot: string): boolean {
+    try {
+        const npmBinRes = runShellCommand('npm', ['root', '-g'], { encoding: 'utf-8', timeout: 5000 });
+        if (npmBinRes.status !== 0 || !npmBinRes.stdout) return false;
+        const globalPkgDir = path.join(npmBinRes.stdout.trim(), PKG.name);
+        if (!fs.existsSync(globalPkgDir)) return false;
+        return path.resolve(fs.realpathSync(globalPkgDir)).toLowerCase() === path.resolve(fs.realpathSync(repoRoot)).toLowerCase();
     } catch {
         return false;
     }
@@ -273,110 +324,91 @@ async function cmdUpdate(): Promise<void> {
         console.log(`  Could not reach npm registry.`);
         return;
     }
-    if (latest === PKG.version) {
+    const cmp = compareSemver(latest, PKG.version);
+    if (cmp === 0) {
         console.log(`  You are on the latest version (v${PKG.version}).`);
+        return;
+    }
+    if (cmp < 0) {
+        console.log(`  Local version (v${PKG.version}) is ahead of npm registry (v${latest}).`);
         return;
     }
 
     console.log(`  Update available: v${PKG.version} -> v${latest}`);
-    const yes = await confirm('Install now?');
+    const autoConfirm = process.argv.includes('--yes') || process.argv.includes('-y');
+    const yes = autoConfirm ? true : await confirm('Install now?');
     if (!yes) {
         console.log(`  Skipped.`);
         return;
     }
 
-    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
     const inGitRepo = isGitWorkingTree();
+
+    console.log(`  Stopping running server instances before update...`);
+    await cmdStop(true);
 
     console.log(`  Updating package...`);
     try {
+        let updatedLocally = false;
         if (inGitRepo) {
             const repoRoot = path.resolve(__dirname, '..');
-            console.log(`  [Git Repo] Pulling latest repository updates...`);
-            const gitRes = spawnSync('git', ['pull', 'origin', 'main'], {
-                cwd: repoRoot,
-                stdio: 'inherit',
-                shell: true,
-                windowsHide: true,
-            });
-            if (gitRes.status !== 0) {
-                console.log(`  Warning: git pull exited with status ${gitRes.status}. Continuing with build...`);
+            const dirtyCheck = spawnSync('git', ['status', '--porcelain'], { cwd: repoRoot, encoding: 'utf-8', windowsHide: true });
+            if (dirtyCheck.stdout && dirtyCheck.stdout.trim().length > 0) {
+                console.log(`  [Git Repo] Local changes detected; skipping git pull and building current workspace...`);
+            } else {
+                console.log(`  [Git Repo] Pulling latest repository updates...`);
+                const gitRes = spawnSync('git', ['pull', '--ff-only', 'origin', 'main'], {
+                    cwd: repoRoot,
+                    stdio: 'inherit',
+                    windowsHide: true,
+                });
+                if (gitRes.status !== 0) {
+                    console.log(`  Warning: git pull exited with status ${gitRes.status}. Continuing with build...`);
+                }
             }
 
             console.log(`  [Git Repo] Installing dependencies & building TypeScript artifacts...`);
-            spawnSync(npmCmd, ['install'], {
-                cwd: repoRoot,
-                stdio: 'inherit',
-                shell: true,
-                windowsHide: true,
-            });
-            const buildRes = spawnSync(npmCmd, ['run', 'build'], {
-                cwd: repoRoot,
-                stdio: 'inherit',
-                shell: true,
-                windowsHide: true,
-            });
+            const instRes = runShellCommand('npm', ['install'], { cwd: repoRoot, stdio: 'inherit', timeout: 180000 });
+            if (instRes.status !== 0) {
+                throw new Error(`npm install failed with code ${instRes.status}`);
+            }
+            const buildRes = runShellCommand('npm', ['run', 'build'], { cwd: repoRoot, stdio: 'inherit', timeout: 120000 });
             if (buildRes.status !== 0) {
                 throw new Error(`npm run build failed with code ${buildRes.status}`);
             }
+            updatedLocally = true;
         }
 
-        console.log(`  [Global NPM] Updating global binary (${PKG.name}@latest)...`);
-        let res = spawnSync(npmCmd, ['install', '-g', `${PKG.name}@latest`], {
-            stdio: 'inherit',
-            timeout: 180000,
-            shell: true,
-            windowsHide: true,
-        });
+        const repoRoot = path.resolve(__dirname, '..');
+        const isLinked = inGitRepo && isGlobalBinLinkedToRepo(repoRoot);
 
-        if (res.status !== 0 || res.error) {
-            console.log(`  Initial install encountered issue, retrying with --force flag...`);
-            res = spawnSync(npmCmd, ['install', '-g', `${PKG.name}@latest`, '--force'], {
+        if (!isLinked) {
+            console.log(`  [Global NPM] Updating global binary (${PKG.name}@${latest})...`);
+            let res = runShellCommand('npm', ['install', '-g', `${PKG.name}@latest`], {
                 stdio: 'inherit',
                 timeout: 180000,
-                shell: true,
-                windowsHide: true,
             });
-        }
 
-        if (res.error) {
-            throw res.error;
-        }
-        if (res.status !== 0) {
-            throw new Error(`npm exited with code ${res.status}`);
+            if (res.status !== 0 || res.error) {
+                console.log(`  Initial install encountered issue, retrying with --force flag...`);
+                res = runShellCommand('npm', ['install', '-g', `${PKG.name}@latest`, '--force'], {
+                    stdio: 'inherit',
+                    timeout: 180000,
+                });
+            }
+
+            if (res.error) throw res.error;
+            if (res.status !== 0) throw new Error(`npm exited with code ${res.status}`);
+        } else if (updatedLocally) {
+            console.log(`  [Global NPM] Global command is linked to this repo; local build is already active.`);
         }
 
         console.log(`\n  \x1b[1;32mSuccessfully updated to v${latest}!\x1b[0m`);
+        console.log(`  Run \x1b[36mrblx-mcp\x1b[0m to launch the updated version.\n`);
 
-        const isCliDirect = process.argv.slice(2).includes('update');
-        if (isCliDirect) {
-            console.log(`  Run \x1b[36mrblx-mcp\x1b[0m to launch the updated version.\n`);
+        if (process.argv.slice(2).includes('update')) {
             process.exit(0);
         }
-
-        console.log(`  Restarting roblox-mcp...\n`);
-
-        if (process.stdin.isTTY) {
-            try {
-                process.stdin.setRawMode(false);
-                process.stdin.pause();
-                process.stdin.removeAllListeners('keypress');
-                process.stdin.removeAllListeners('data');
-            } catch {}
-        }
-
-        const binPath = path.resolve(__dirname, '..', 'bin', 'roblox-mcp');
-        const entryScript = fs.existsSync(binPath) ? binPath : __filename;
-        const cleanArgs = process.argv.slice(2).filter(a => a !== 'update');
-
-        const child = spawn(process.execPath, [entryScript, ...cleanArgs], {
-            stdio: 'inherit',
-            detached: false
-        });
-
-        child.on('exit', (code: number | null) => {
-            process.exit(code || 0);
-        });
         return;
     } catch (err: any) {
         console.error(`  \x1b[31mUpdate failed:\x1b[0m ${err.message}`);
@@ -518,6 +550,7 @@ function startListening(server: any, port: number, onListening: () => Promise<vo
 
 async function cmdStart(isDaemon: boolean = false, withProxy: boolean = false): Promise<void> {
     const PORT = getPort();
+    process.env.MCP_PORT = String(PORT);
     const DISCOVERY_PORT = getDiscoveryPort();
 
     await ensurePortAvailable(PORT);
@@ -558,6 +591,64 @@ async function cmdStart(isDaemon: boolean = false, withProxy: boolean = false): 
     });
 }
 
+function probeExistingServer(port: number): Promise<boolean> {
+    return new Promise((resolve) => {
+        const req = http.get(`http://127.0.0.1:${port}/type`, { timeout: 600 }, (res: any) => {
+            let body = '';
+            res.on('data', (c: Buffer) => { body += c.toString(); });
+            res.on('end', () => {
+                try {
+                    const data = JSON.parse(body);
+                    resolve(res.statusCode === 200 && data && data.server === 'roblox-difz');
+                } catch {
+                    resolve(false);
+                }
+            });
+        });
+        req.on('error', () => resolve(false));
+        req.on('timeout', () => { req.destroy(); resolve(false); });
+    });
+}
+
+function forwardMcpOverHttp(port: number, message: Record<string, any>): Promise<any> {
+    return new Promise((resolve) => {
+        const payload = JSON.stringify({ jsonrpc: '2.0', id: Date.now(), ...message });
+        const req = http.request({
+            hostname: '127.0.0.1',
+            port,
+            path: '/mcp',
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(payload),
+            },
+            timeout: 120000,
+        }, (res: any) => {
+            let body = '';
+            res.on('data', (c: Buffer) => { body += c.toString(); });
+            res.on('end', () => {
+                try {
+                    const parsed = JSON.parse(body);
+                    resolve({ result: parsed.result, error: parsed.error });
+                } catch (err: any) {
+                    resolve({ error: { code: -32603, message: `Invalid response from HTTP server: ${err.message}` } });
+                }
+            });
+        });
+        req.on('error', (err: any) => {
+            resolve({ error: { code: -32603, message: `HTTP bridge error: ${err.message}` } });
+        });
+        req.on('timeout', () => {
+            req.destroy();
+            resolve({ error: { code: -32603, message: 'HTTP bridge request timed out' } });
+        });
+        req.write(payload);
+        req.end();
+    });
+}
+
+let _isStdioBridge = false;
+
 async function cmdStdio(): Promise<void> {
     let createApp: any;
     let initMcpServer: any;
@@ -573,17 +664,42 @@ async function cmdStdio(): Promise<void> {
     }
 
     const PORT = getPort();
+    process.env.MCP_PORT = String(PORT);
     const DISCOVERY_PORT = getDiscoveryPort();
+
+    let shuttingDown = false;
+    const shutdownStdio = () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        if (!_isStdioBridge) cleanupAll();
+        process.exit(0);
+    };
+
+    if (await probeExistingServer(PORT)) {
+        _isStdioBridge = true;
+        const bridgeHandler = {
+            handleMessage: (msg: Record<string, any>) => forwardMcpOverHttp(PORT, msg),
+        };
+        const mcpServer = initMcpServer(bridgeHandler);
+        mcpServer.onclose = shutdownStdio;
+        process.stdin.on('end', shutdownStdio);
+        process.stdin.on('close', shutdownStdio);
+        await mcpServer.connect(new StdioServerTransport());
+        process.stderr.write(`  [rblx-mcp] Connected stdio bridge to active server on port ${PORT}\n`);
+        return;
+    }
 
     await ensurePortAvailable(PORT);
     if (DISCOVERY_PORT !== PORT) {
         await ensurePortAvailable(DISCOVERY_PORT);
     }
 
-    const { server, queue, tools, sessions, processManager } = createApp();
+    const { server, mcp } = createApp();
+    _activeServer = server;
 
-    const mcpServer = initMcpServer(queue, tools, sessions, processManager);
-    await mcpServer.connect(new StdioServerTransport());
+    await startListening(server, PORT, () => {
+        try { fs.writeFileSync(PID_FILE, String(process.pid), 'utf-8'); } catch {}
+    });
 
     if (DISCOVERY_PORT !== PORT) {
         _discoveryServer = new DiscoveryServer({
@@ -593,9 +709,13 @@ async function cmdStdio(): Promise<void> {
         await _discoveryServer.start();
     }
 
-    await startListening(server, PORT, () => {
-        process.stderr.write(`  [rblx-mcp] Ready on port ${PORT} (discovery: ${DISCOVERY_PORT})\n`);
-    });
+    const mcpServer = initMcpServer(mcp);
+    mcpServer.onclose = shutdownStdio;
+    process.stdin.on('end', shutdownStdio);
+    process.stdin.on('close', shutdownStdio);
+
+    await mcpServer.connect(new StdioServerTransport());
+    process.stderr.write(`  [rblx-mcp] Ready on port ${PORT} (discovery: ${DISCOVERY_PORT})\n`);
 }
 
 function showPostStartMenu(port: number, pid: number): void {
@@ -834,7 +954,7 @@ async function startTray(port: number, _pid: number): Promise<void> {
     } catch (err: any) {}
 }
 
-async function cmdStop(): Promise<void> {
+async function cmdStop(quiet: boolean = false): Promise<void> {
     try { getProxyManager().stopProxyTunnel(); } catch {}
     _proxyUrl = null;
     const PORT = getPort();
@@ -870,7 +990,7 @@ async function cmdStop(): Promise<void> {
         }
     }
 
-    if (!stoppedAny) {
+    if (!stoppedAny && !quiet) {
         console.log(`  No server found running on port ${PORT}.`);
     }
 }
@@ -1144,7 +1264,9 @@ function showInteractiveMenu(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-    console.clear();
+    if (!IS_STDIO && process.stdout.isTTY) {
+        console.clear();
+    }
     process.title = 'rblx-mcp';
     const args = process.argv.slice(2);
 
@@ -1175,7 +1297,7 @@ async function main(): Promise<void> {
 }
 
 function cleanupAll(): void {
-    if (_isHandingOverToDaemon) return;
+    if (_isHandingOverToDaemon || _isStdioBridge) return;
     cleanupPidFile();
     try { getProxyManager().stopProxyTunnel(); } catch {}
     _proxyUrl = null;

@@ -113,42 +113,61 @@ local HttpService = cloneref(game:GetService("HttpService"))
 local DISCOVERY_PORT = 58295
 local HOST = G_GET("MCP_HOST") or "127.0.0.1"
 local PORT = G_GET("MCP_PORT") or 28429
-
--- Dynamic port discovery from fixed localhost discovery endpoint
-pcall(function()
-	local body = nil
-	local reqFn = (syn and syn.request) or (http and http.request) or http_request or request
-	if reqFn then
-		local res = reqFn({
-			Url = "http://" .. HOST .. ":" .. DISCOVERY_PORT .. "/port",
-			Method = "GET"
-		})
-		if res and (res.StatusCode == 200 or res.Status == 200) then
-			body = res.Body
-		end
-	end
-	if not body and game and game.HttpGet then
-		local ok, res = pcall(function()
-			return game:HttpGet("http://" .. HOST .. ":" .. DISCOVERY_PORT .. "/port")
-		end)
-		if ok and res then
-			body = res
-		end
-	end
-	if body and #body > 0 then
-		local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
-		if ok and data and data.port then
-			PORT = tonumber(data.port) or PORT
-		else
-			local num = tonumber(body:match("%d+"))
-			if num and num > 0 and num <= 65535 then
-				PORT = num
-			end
-		end
-	end
-end)
+local SKIP_DISCOVERY = G_GET("MCP_SKIP_DISCOVERY") or false
 
 local WS_URL = "ws://" .. HOST .. ":" .. PORT .. "/ws"
+local STREAM_BASE = "http://" .. HOST .. ":" .. PORT
+
+local function discoverPort()
+	if SKIP_DISCOVERY then
+		return false
+	end
+	local discovered = false
+	pcall(function()
+		local body = nil
+		local reqFn = (syn and syn.request) or (http and http.request) or http_request or request
+		if reqFn then
+			local res = reqFn({
+				Url = "http://" .. HOST .. ":" .. DISCOVERY_PORT .. "/port",
+				Method = "GET"
+			})
+			if res and (res.StatusCode == 200 or res.Status == 200) then
+				body = res.Body
+			end
+		end
+		if not body and game and game.HttpGet then
+			local ok, res = pcall(function()
+				return game:HttpGet("http://" .. HOST .. ":" .. DISCOVERY_PORT .. "/port")
+			end)
+			if ok and res then
+				body = res
+			end
+		end
+		if body and #body > 0 then
+			local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
+			if ok and data and data.port then
+				local newPort = tonumber(data.port)
+				if newPort and newPort > 0 and newPort <= 65535 then
+					PORT = newPort
+					WS_URL = "ws://" .. HOST .. ":" .. PORT .. "/ws"
+					STREAM_BASE = "http://" .. HOST .. ":" .. PORT
+					discovered = true
+				end
+			else
+				local num = tonumber(body:match("%d+"))
+				if num and num > 0 and num <= 65535 then
+					PORT = num
+					WS_URL = "ws://" .. HOST .. ":" .. PORT .. "/ws"
+					STREAM_BASE = "http://" .. HOST .. ":" .. PORT
+					discovered = true
+				end
+			end
+		end
+	end)
+	return discovered
+end
+
+discoverPort()
 
 local function stopMcpHost()
 	local reqFn = (syn and syn.request) or (http and http.request) or http_request or request
@@ -260,56 +279,78 @@ local function getFullPath(inst)
 end
 local function resolvePath(str)
 	if type(str) ~= "string" then
-		return nil
+		return nil, "path must be a string"
 	end
 	local clean = str:match("^%s*(.-)%s*$")
 	if clean == "" then
-		return nil
+		return nil, "empty path"
 	end
-	local srv = clean:match("^game%s*:%s*GetService%s*%(%s*[\"'](.+?)[\"']%s*%)")
+	clean = clean:gsub('%["([^"]+)"%]', ".%1"):gsub("%['([^']+)'%]", ".%1")
+	local srv, rest = clean:match("^game%s*:%s*GetService%s*%(%s*[\"'](.-)[\"']%s*%)(.*)$")
+	local obj = nil
+	local parts = {}
 	if srv then
 		local o, e = pcall(function()
 			return cloneref(game:GetService(srv))
 		end)
-		return o and e or nil
-	end
-	if clean:sub(1, 5) == "game." then
-		clean = clean:sub(6)
-	elseif clean:sub(1, 10) == "workspace." then
-		clean = "Workspace." .. clean:sub(11)
-	elseif clean:sub(1, 8) == "players." then
-		clean = "Players." .. clean:sub(9)
-	end
-	local parts = {}
-	for p in clean:gmatch("[^.\\/]+") do
-		table.insert(parts, p)
-	end
-	if #parts == 0 then
-		return game
-	end
-	local obj
-	if parts[1] == "game" then
-		obj = game
-		table.remove(parts, 1)
-	elseif parts[1] == "Workspace" then
-		obj = workspace
-		table.remove(parts, 1)
-	elseif parts[1] == "Players" then
-		obj = Players
-		table.remove(parts, 1)
-	elseif parts[1] == "LocalPlayer" then
-		obj = LocalPlayer
-		table.remove(parts, 1)
+		if not o or not e then
+			return nil, "Service not found: " .. tostring(srv)
+		end
+		obj = e
+		if rest and rest ~= "" then
+			for p in rest:gmatch("[^.\\/]+") do
+				table.insert(parts, p)
+			end
+		end
 	else
-		obj = game
+		if clean == "game" then
+			return game
+		elseif clean:lower() == "workspace" then
+			return workspace
+		elseif clean:lower() == "localplayer" then
+			return LocalPlayer
+		end
+		if clean:sub(1, 5) == "game." then
+			clean = clean:sub(6)
+		elseif clean:sub(1, 10):lower() == "workspace." then
+			clean = "Workspace." .. clean:sub(11)
+		elseif clean:sub(1, 8):lower() == "players." then
+			clean = "Players." .. clean:sub(9)
+		end
+		for p in clean:gmatch("[^.\\/]+") do
+			table.insert(parts, p)
+		end
+		if #parts == 0 then
+			return game
+		end
+		if parts[1] == "game" then
+			obj = game
+			table.remove(parts, 1)
+		elseif parts[1] == "Workspace" then
+			obj = workspace
+			table.remove(parts, 1)
+		elseif parts[1] == "Players" then
+			obj = Players
+			table.remove(parts, 1)
+		elseif parts[1] == "LocalPlayer" then
+			obj = LocalPlayer
+			table.remove(parts, 1)
+		else
+			obj = game
+		end
 	end
-	if #parts == 0 then
+	if not obj or #parts == 0 then
 		return obj
 	end
 	for _, name in ipairs(parts) do
-		local c = obj:FindFirstChild(name)
+		local c = nil
+		if obj == Players and name == "LocalPlayer" and LocalPlayer then
+			c = LocalPlayer
+		else
+			c = obj:FindFirstChild(name)
+		end
 		if not c then
-			return nil
+			return nil, "Child not found: " .. tostring(name)
 		end
 		obj = c
 	end
@@ -795,7 +836,6 @@ end
 -- POSTs results to /stream/result. Both sides speak the same task/result JSON
 -- shape as the WebSocket transport, so HANDLERS need no changes.
 
-local STREAM_BASE = "http://" .. HOST .. ":" .. PORT
 local STREAM_ACTIVE = false
 local STREAM_LAST_PONG = 0
 
@@ -841,6 +881,9 @@ local function streamPoll(timeoutMs)
 	end)
 	if not ok or not data then
 		return nil, "poll decode failed"
+	end
+	if data.status == "unregistered" then
+		return nil, "unregistered"
 	end
 	if data.task then
 		local t = data.task
@@ -974,7 +1017,7 @@ local function handleDumpRemotes(args)
 	return { success = true, count = #remotes, remotes = remotes }
 end
 local function handleConsoleLog(args)
-	local lt = args.log_type or "all"
+	local lt = tostring(args.log_type or "all"):lower()
 	local ml = args.max_lines or 100
 	local logs = LogService:GetLogHistory()
 	local entries = {}
@@ -985,7 +1028,10 @@ local function handleConsoleLog(args)
 		end
 		local e = logs[i]
 		local mt = tostring(e.messageType):lower()
-		if lt == "all" or mt:find(lt) then
+		local match = lt == "all"
+			or (lt == "message" and mt:find("output"))
+			or (lt ~= "message" and mt:find(lt))
+		if match then
 			table.insert(entries, 1, { message = e.message, type = mt, timestamp = e.timestamp or tick() })
 			count = count + 1
 		end
@@ -993,7 +1039,7 @@ local function handleConsoleLog(args)
 	return { success = true, count = #entries, entries = entries }
 end
 local function handleNetworkOwnership(args)
-	local scope, err = resolvePath(args.scope or 'game:GetService("Workspace")')
+	local scope, err = resolvePath(args.container_filter or args.scope or 'game:GetService("Workspace")')
 	if not scope then
 		return { success = false, error = err }
 	end
@@ -1037,10 +1083,13 @@ local function handleCodeExec(args)
 		pcall(setthreadidentity, 8)
 	end
 
-	local envOverrides = jsonDecode(args.environment_overrides)
-	local ok, fn = pcall(safeLoad, code)
+	local envOverrides = type(args.environment_overrides) == "table" and args.environment_overrides or jsonDecode(args.environment_overrides)
+	local ok, fn, compileErr = pcall(safeLoad, code)
 	if not ok then
 		return { success = false, error = "Compile error: " .. tostring(fn) }
+	end
+	if type(fn) ~= "function" then
+		return { success = false, error = "Compile error: " .. tostring(compileErr or fn) }
 	end
 	if envOverrides then
 		for k, v in pairs(envOverrides) do
@@ -1091,10 +1140,13 @@ local function handleCodeExecFile(args)
 		pcall(setthreadidentity, 8)
 	end
 
-	local envOverrides = jsonDecode(args.environment_overrides)
-	local ok, fn = pcall(safeLoad, code)
+	local envOverrides = type(args.environment_overrides) == "table" and args.environment_overrides or jsonDecode(args.environment_overrides)
+	local ok, fn, compileErr = pcall(safeLoad, code)
 	if not ok then
 		return { success = false, error = "Compile error: " .. tostring(fn) }
+	end
+	if type(fn) ~= "function" then
+		return { success = false, error = "Compile error: " .. tostring(compileErr or fn) }
 	end
 	if envOverrides then
 		for k, v in pairs(envOverrides) do
@@ -1150,17 +1202,45 @@ local function handleWorkspaceObjects(args)
 	walk(workspace, 0)
 	return { success = true, count = #results, objects = results }
 end
-local function handlePlayerState()
+local function handlePlayerState(args)
+	args = args or {}
 	if not LocalPlayer then
 		return { success = false, error = "No LocalPlayer" }
 	end
 	local data = { DisplayName = LocalPlayer.DisplayName, UserId = LocalPlayer.UserId, Name = LocalPlayer.Name }
-	if LocalPlayer.Character then
+	if args.include_character ~= false and LocalPlayer.Character then
+		data.CharacterPath = getFullPath(LocalPlayer.Character)
 		local hum = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
 		if hum then
 			data.Health = hum.Health
 			data.MaxHealth = hum.MaxHealth
 			data.WalkSpeed = hum.WalkSpeed
+			data.JumpPower = hum.JumpPower
+			data.HipHeight = hum.HipHeight
+		end
+		local hrp = LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			data.Position = serialize(hrp.Position)
+		end
+	end
+	if args.include_leaderstats then
+		local ls = LocalPlayer:FindFirstChild("leaderstats")
+		if ls then
+			local stats = {}
+			for _, v in ipairs(ls:GetChildren()) do
+				pcall(function() stats[v.Name] = v.Value end)
+			end
+			data.Leaderstats = stats
+		end
+	end
+	if args.include_backpack then
+		local bp = LocalPlayer:FindFirstChild("Backpack")
+		if bp then
+			local items = {}
+			for _, c in ipairs(bp:GetChildren()) do
+				table.insert(items, { Name = c.Name, ClassName = c.ClassName })
+			end
+			data.Backpack = items
 		end
 	end
 	return { success = true, player = data }
@@ -1174,14 +1254,17 @@ local function handleRemoteFire(args)
 	if not inst then
 		return { success = false, error = err }
 	end
-	local fa = jsonDecode(args.arguments) or args.args or {}
-	local method = args.method or "FireServer"
+	local fa = type(args.arguments) == "table" and args.arguments or jsonDecode(args.arguments) or (type(args.args) == "table" and args.args) or {}
+	local method = args.method
+	if not method then
+		method = inst:IsA("RemoteFunction") and "InvokeServer" or "FireServer"
+	end
 	local ok, r = pcall(function()
-		if method == "FireServer" then
+		if method == "InvokeServer" or inst:IsA("RemoteFunction") then
+			return inst:InvokeServer(table.unpack(fa))
+		else
 			inst:FireServer(table.unpack(fa))
 			return { fired = true }
-		else
-			return inst:InvokeServer(table.unpack(fa))
 		end
 	end)
 	if not ok then
@@ -1198,7 +1281,21 @@ local function handleRemoteConns(args)
 	if not inst then
 		return { success = false, error = err }
 	end
-	local conns = getconnections(inst)
+	if type(getconnections) ~= "function" then
+		return { success = false, error = "getconnections not supported" }
+	end
+	local sig = inst
+	if typeof(inst) == "Instance" then
+		if inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent") then
+			sig = inst.OnClientEvent
+		elseif inst:IsA("GuiButton") then
+			sig = inst.Activated
+		end
+	end
+	local ok, conns = pcall(getconnections, sig)
+	if not ok or type(conns) ~= "table" then
+		return { success = false, error = "Failed to inspect connections: " .. tostring(conns) }
+	end
 	local results = {}
 	for _, c in ipairs(conns) do
 		table.insert(results, { connected = c.Connected, enabled = c.Enabled, functionInfo = tostring(c.Function) })
@@ -1236,7 +1333,13 @@ local function handleTreeExplore(args)
 					end
 				end
 				if match and np ~= "" then
-					match = inst.Name:lower():find(np:lower()) ~= nil
+					if np:find("[*?]") and not np:find("[%^%$%(%)%[%]%+%-]") then
+						local pat = "^" .. np:gsub("([%^%$%(%)%%%.%[%]%+%-])", "%%%1"):gsub("%*", ".*"):gsub("%?", ".") .. "$"
+						match = inst.Name:lower():match(pat:lower()) ~= nil
+					else
+						local okPat, found = pcall(string.find, inst.Name:lower(), np:lower())
+						match = okPat and found ~= nil or inst.Name:lower():find(np:lower(), 1, true) ~= nil
+					end
 				end
 				if match then
 					table.insert(results, { Name = inst.Name, ClassName = inst.ClassName, Path = getFullPath(inst) })
@@ -1249,23 +1352,73 @@ local function handleTreeExplore(args)
 		walk(root, 0)
 		return { success = true, count = #results, instances = results }
 	end
+	if action == "class_collect" then
+		local cn = args.class_name or ""
+		if cn == "" then
+			return { success = false, error = "class_name required" }
+		end
+		local root, err = resolvePath(args.scope or args.start_path or "game")
+		if not root then
+			return { success = false, error = err }
+		end
+		local mr = args.max_results or 200
+		local nf = (args.name_filter or args.name_pattern or ""):lower()
+		local incSub = args.include_subclasses == true
+		local results = {}
+		local function walk(inst)
+			if mr > 0 and #results >= mr then
+				return
+			end
+			local okCls = inst ~= game and (inst.ClassName == cn or (incSub and inst:IsA(cn)))
+			if okCls and (nf == "" or inst.Name:lower():find(nf, 1, true)) then
+				table.insert(results, { Name = inst.Name, ClassName = inst.ClassName, Path = getFullPath(inst) })
+			end
+			for _, c in ipairs(inst:GetChildren()) do
+				walk(c)
+			end
+		end
+		walk(root)
+		return { success = true, count = #results, instances = results }
+	end
 	if action == "services" then
 		local results = {}
 		for _, c in ipairs(game:GetChildren()) do
-			if c.ClassName:find("Service") or c.ClassName:find("Provider") then
-				table.insert(results, { Name = c.Name, ClassName = c.ClassName, Path = getFullPath(c) })
+			if c.ClassName:find("Service") or c.ClassName:find("Provider") or c.Name == "Workspace" then
+				local entry = { Name = c.Name, ClassName = c.ClassName, Path = getFullPath(c) }
+				if args.include_children then
+					local kids = {}
+					for _, k in ipairs(c:GetChildren()) do
+						table.insert(kids, { Name = k.Name, ClassName = k.ClassName })
+					end
+					entry.children = kids
+				end
+				table.insert(results, entry)
 			end
 		end
 		return { success = true, count = #results, services = results }
 	end
 	if action == "children" then
-		local inst, err = resolvePath(args.instance_path or "game")
+		local inst, err = resolvePath(args.instance_path or args.target_path or args.path or "game")
 		if not inst then
 			return { success = false, error = err }
 		end
 		local children = {}
 		for _, c in ipairs(inst:GetChildren()) do
-			table.insert(children, { Name = c.Name, ClassName = c.ClassName })
+			table.insert(children, { Name = c.Name, ClassName = c.ClassName, Path = getFullPath(c) })
+		end
+		local durationMs = tonumber(args.duration_ms) or 0
+		if durationMs > 0 then
+			local events = {}
+			local c1 = inst.ChildAdded:Connect(function(ch)
+				table.insert(events, { event = "added", Name = ch.Name, ClassName = ch.ClassName, Path = getFullPath(ch) })
+			end)
+			local c2 = inst.ChildRemoved:Connect(function(ch)
+				table.insert(events, { event = "removed", Name = ch.Name, ClassName = ch.ClassName })
+			end)
+			task.wait(math.min(durationMs / 1000, 30))
+			pcall(function() c1:Disconnect() end)
+			pcall(function() c2:Disconnect() end)
+			return { success = true, count = #children, children = children, changes = events }
 		end
 		return { success = true, count = #children, children = children }
 	end
@@ -1311,24 +1464,33 @@ local function handleTreeExplore(args)
 			return { success = false, error = err }
 		end
 		local mr = args.max_results or 200
+		local cfFilter = args.class_filter or ""
+		local allowedCls = {}
+		if cfFilter ~= "" then
+			for cls in cfFilter:gmatch("[^,]+") do
+				allowedCls[cls:match("^%s*(.-)%s*$") or ""] = true
+			end
+		end
 		local results = {}
 		local function walk(inst)
 			if mr > 0 and #results >= mr then
 				return
 			end
-			local ok, cf = pcall(function()
-				return inst:GetPivot()
-			end)
-			if ok then
-				local dx = cf.Position.X - pos.x
-				local dy = cf.Position.Y - pos.y
-				local dz = cf.Position.Z - pos.z
-				local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-				if dist <= radius then
-					table.insert(
-						results,
-						{ Name = inst.Name, ClassName = inst.ClassName, Path = getFullPath(inst), distance = dist }
-					)
+			if next(allowedCls) == nil or allowedCls[inst.ClassName] then
+				local ok, cf = pcall(function()
+					return inst:GetPivot()
+				end)
+				if ok then
+					local dx = cf.Position.X - (pos.x or 0)
+					local dy = cf.Position.Y - (pos.y or 0)
+					local dz = cf.Position.Z - (pos.z or 0)
+					local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+					if dist <= radius then
+						table.insert(
+							results,
+							{ Name = inst.Name, ClassName = inst.ClassName, Path = getFullPath(inst), distance = dist }
+						)
+					end
 				end
 			end
 			for _, c in ipairs(inst:GetChildren()) do
@@ -1339,25 +1501,35 @@ local function handleTreeExplore(args)
 		return { success = true, count = #results, instances = results }
 	end
 	if action == "tag_collect" then
-		local tn = args.tag_name or ""
-		if tn == "" then
-			return { success = false, error = "tag_name required" }
+		local tagList = {}
+		if type(args.tags) == "table" then
+			tagList = args.tags
+		elseif type(args.tags) == "string" then
+			tagList = jsonDecode(args.tags) or { args.tags }
+		elseif args.tag_name and args.tag_name ~= "" then
+			tagList = { args.tag_name }
 		end
-		local ok, instances = pcall(function()
-			return CollectionService:GetTagged(tn)
-		end)
-		if not ok then
-			return { success = false, error = "CollectionService error" }
+		if #tagList == 0 then
+			return { success = false, error = "tags or tag_name required" }
 		end
 		local mr = args.max_results or 200
 		local results = {}
-		local c = 0
-		for _, inst in ipairs(instances) do
-			if mr > 0 and c >= mr then
-				break
+		local seen = {}
+		for _, tn in ipairs(tagList) do
+			local ok, instances = pcall(function()
+				return CollectionService:GetTagged(tn)
+			end)
+			if ok and type(instances) == "table" then
+				for _, inst in ipairs(instances) do
+					if mr > 0 and #results >= mr then
+						break
+					end
+					if not seen[inst] then
+						seen[inst] = true
+						table.insert(results, { Name = inst.Name, ClassName = inst.ClassName, Path = getFullPath(inst), tag = tn })
+					end
+				end
 			end
-			table.insert(results, { Name = inst.Name, ClassName = inst.ClassName, Path = getFullPath(inst) })
-			c = c + 1
 		end
 		return { success = true, count = #results, instances = results }
 	end
@@ -1420,8 +1592,11 @@ local function handleTreeExplore(args)
 		return { success = true, message = "Fired ProximityPrompt" }
 	end
 	if action == "nil_realm" then
-		local fc = args.filter_by_class or ""
-		local mi = args.max_instances or 200
+		local fc = args.class_filter or args.filter_by_class or ""
+		local mi = args.max_results or args.max_instances or 200
+		if type(getnilinstances) ~= "function" then
+			return { success = false, error = "getnilinstances not supported" }
+		end
 		local results = {}
 		for _, c in ipairs(getnilinstances()) do
 			if mi > 0 and #results >= mi then
@@ -1435,12 +1610,47 @@ local function handleTreeExplore(args)
 	end
 	return { success = false, error = "Unknown action: " .. tostring(action) }
 end
+local function coercePropValue(v)
+	if type(v) == "table" then
+		if v.x ~= nil and v.y ~= nil and v.z ~= nil then
+			if v.qw ~= nil then
+				return CFrame.new(v.x, v.y, v.z, v.qx or 0, v.qy or 0, v.qz or 0, v.qw)
+			end
+			return Vector3.new(v.x, v.y, v.z)
+		elseif v.x ~= nil and v.y ~= nil then
+			return Vector2.new(v.x, v.y)
+		elseif v.r ~= nil and v.g ~= nil and v.b ~= nil then
+			return Color3.new(v.r, v.g, v.b)
+		end
+	elseif type(v) == "string" and v:sub(1, 5) == "Enum." then
+		local parts = {}
+		for part in v:gmatch("[^.]+") do
+			table.insert(parts, part)
+		end
+		if #parts == 3 then
+			local okE, enumVal = pcall(function()
+				return Enum[parts[2]][parts[3]]
+			end)
+			if okE and enumVal ~= nil then
+				return enumVal
+			end
+		end
+	end
+	return v
+end
+
 local function handlePropertyRead(args)
-	local inst, err = resolvePath(args.instance_path or args.path or "game")
+	local inst, err = resolvePath(args.instance_path or args.target_path or args.path or "game")
 	if not inst then
 		return { success = false, error = err }
 	end
-	local pn = (args.property_map or args.property_list or args.properties) or { "Name", "ClassName" }
+	local pn = args.property_list or args.properties or args.property_map
+	if type(pn) == "string" then
+		pn = jsonDecode(pn)
+	end
+	if type(pn) ~= "table" then
+		pn = { "Name", "ClassName" }
+	end
 	local result = { _path = getFullPath(inst), _className = inst.ClassName }
 	for _, p in ipairs(pn) do
 		local ok, v = pcall(function()
@@ -1454,20 +1664,48 @@ local function handlePropertyRead(args)
 end
 local function handleGuiInject(args)
 	local gt = args.gui_type or "ScreenGui"
-	local gn = args.gui_name or "McpOverlay"
+	local gn = args.name or args.gui_name or "McpOverlay"
 	local pp = args.parent_path or 'game:GetService("CoreGui")'
 	local parent, err = resolvePath(pp)
 	if not parent then
-		return { success = false, error = "Parent not found" }
+		parent = gethui()
 	end
-	local props = jsonDecode((args.property_map or args.property_list or args.properties)) or {}
+	local rawProps = args.property_map or args.property_list or args.properties
+	local props = type(rawProps) == "table" and rawProps or jsonDecode(rawProps) or {}
+	local childrenDef = type(args.children) == "table" and args.children or jsonDecode(args.children)
+	local function buildGui(def, parentInst)
+		local cls = def.class_name or def.ClassName or def.type or "Frame"
+		local el = Instance.new(cls)
+		if def.name or def.Name then el.Name = def.name or def.Name end
+		for k, v in pairs(def) do
+			if k ~= "class_name" and k ~= "ClassName" and k ~= "type" and k ~= "children" and k ~= "name" and k ~= "Name" then
+				pcall(function() el[k] = coercePropValue(v) end)
+			end
+		end
+		if type(def.properties) == "table" then
+			for k, v in pairs(def.properties) do
+				pcall(function() el[k] = coercePropValue(v) end)
+			end
+		end
+		el.Parent = parentInst
+		if type(def.children) == "table" then
+			for _, childDef in ipairs(def.children) do
+				pcall(buildGui, childDef, el)
+			end
+		end
+	end
 	local ok, ng = pcall(function()
 		local inst = Instance.new(gt)
 		inst.Name = gn
 		for k, v in pairs(props) do
-			inst[k] = v
+			pcall(function() inst[k] = coercePropValue(v) end)
 		end
 		inst.Parent = parent
+		if type(childrenDef) == "table" then
+			for _, childDef in ipairs(childrenDef) do
+				pcall(buildGui, childDef, inst)
+			end
+		end
 		return inst
 	end)
 	if not ok then
@@ -1477,6 +1715,13 @@ local function handleGuiInject(args)
 end
 local function handleGuiDump(args)
 	local root = gethui()
+	if args.root_container == "CoreGui" then
+		root = CoreGui
+	elseif args.root_container == "PlayerGui" and LocalPlayer then
+		root = LocalPlayer:FindFirstChild("PlayerGui") or root
+	elseif args.root_container == "StarterGui" then
+		pcall(function() root = cloneref(game:GetService("StarterGui")) end)
+	end
 	local md = args.max_depth or 10
 	local results = {}
 	local function walk(inst, d)
@@ -1535,7 +1780,11 @@ local function handleFileOp(args)
 		if p == "" then
 			return { success = false, error = "path required" }
 		end
-		pcall(delfile, p)
+		if type(isfolder) == "function" and isfolder(p) and type(delfolder) == "function" then
+			pcall(delfolder, p)
+		else
+			pcall(delfile, p)
+		end
 		return { success = true, deleted = p }
 	end
 	if a == "list" then
@@ -1583,8 +1832,73 @@ local function handleHiddenProp(args)
 	end
 	return { success = false, error = "Unknown action" }
 end
+local function handleTeleport(args)
+	if not LocalPlayer or not LocalPlayer.Character then
+		return { success = false, error = "No character" }
+	end
+	local hrp = LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return { success = false, error = "No HumanoidRootPart" }
+	end
+	local tType = args.target_type
+	local targetName = args.target_name or args.player or args.player_name or args.target_part or args.target_path
+	if not tType then
+		if args.coordinates or (args.x ~= nil and args.y ~= nil and args.z ~= nil) then
+			tType = "coordinates"
+		elseif args.player or args.player_name then
+			tType = "player"
+		elseif args.target_part or args.target_path or args.target_name then
+			tType = "instance"
+		end
+	end
+	if tType == "coordinates" then
+		local c = args.coordinates or { x = args.x or 0, y = args.y or 0, z = args.z or 0 }
+		hrp.CFrame = CFrame.new(Vector3.new(tonumber(c.x) or 0, tonumber(c.y) or 0, tonumber(c.z) or 0))
+		return { success = true, targetType = "coordinates", position = serialize(hrp.Position) }
+	elseif tType == "player" then
+		local q = tostring(targetName or ""):lower()
+		local targetPlayer = nil
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= LocalPlayer and (p.Name:lower() == q or p.DisplayName:lower() == q or p.Name:lower():find(q, 1, true)) then
+				targetPlayer = p
+				break
+			end
+		end
+		if not targetPlayer or not targetPlayer.Character then
+			return { success = false, error = "Target player or character not found: " .. tostring(targetName) }
+		end
+		local tHrp = targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if not tHrp then
+			return { success = false, error = "Target player has no HumanoidRootPart" }
+		end
+		hrp.CFrame = tHrp.CFrame * CFrame.new(0, 0, 3)
+		return { success = true, targetType = "player", player = targetPlayer.Name, position = serialize(hrp.Position) }
+	elseif tType == "instance" then
+		local inst = resolvePath(tostring(targetName or ""))
+		if not inst then
+			return { success = false, error = "Instance not found: " .. tostring(targetName) }
+		end
+		local okPivot, cf = pcall(function() return inst:GetPivot() end)
+		if okPivot and cf then
+			hrp.CFrame = cf + Vector3.new(0, 3, 0)
+			return { success = true, targetType = "instance", path = getFullPath(inst), position = serialize(hrp.Position) }
+		elseif inst:IsA("BasePart") then
+			hrp.CFrame = inst.CFrame + Vector3.new(0, 3, 0)
+			return { success = true, targetType = "instance", path = getFullPath(inst), position = serialize(hrp.Position) }
+		end
+		return { success = false, error = "Instance has no 3D position: " .. getFullPath(inst) }
+	elseif tType == "mouse" then
+		local m = LocalPlayer:GetMouse()
+		if m and m.Hit then
+			hrp.CFrame = m.Hit + Vector3.new(0, 3, 0)
+			return { success = true, targetType = "mouse", position = serialize(hrp.Position) }
+		end
+		return { success = false, error = "Mouse hit unavailable" }
+	end
+	return { success = false, error = "Teleport target required (coordinates, player, target_part, or mouse)" }
+end
+
 local function handleStateBypass(args)
-	local a = args.action or "speed"
 	if not LocalPlayer or not LocalPlayer.Character then
 		return { success = false, error = "No character" }
 	end
@@ -1592,8 +1906,92 @@ local function handleStateBypass(args)
 	if not hum then
 		return { success = false, error = "No Humanoid" }
 	end
+	local rawMap = args.property_map or args.properties
+	if rawMap ~= nil then
+		local pmap = type(rawMap) == "table" and rawMap or jsonDecode(rawMap)
+		if type(pmap) == "table" then
+			local applied = {}
+			local prev = {}
+			local prevNoclip = {}
+			for k, v in pairs(pmap) do
+				if k == "Noclip" or k == "noclip" then
+					local nc = (v == true)
+					for _, part in ipairs(LocalPlayer.Character:GetDescendants()) do
+						if part:IsA("BasePart") then
+							prevNoclip[part] = part.CanCollide
+							part.CanCollide = not nc
+						end
+					end
+					if nc then
+						if G_GET("MCP_NOCLIP_CONN") then
+							pcall(function() G_GET("MCP_NOCLIP_CONN"):Disconnect() end)
+						end
+						G_SET("MCP_NOCLIP_CONN", RunService.Stepped:Connect(function()
+							if LocalPlayer and LocalPlayer.Character then
+								for _, part in ipairs(LocalPlayer.Character:GetDescendants()) do
+									if part:IsA("BasePart") then part.CanCollide = false end
+								end
+							end
+						end))
+					else
+						if G_GET("MCP_NOCLIP_CONN") then
+							pcall(function() G_GET("MCP_NOCLIP_CONN"):Disconnect() end)
+							G_SET("MCP_NOCLIP_CONN", nil)
+						end
+					end
+					applied[k] = nc
+				elseif k == "InfiniteJump" or k == "infinite_jump" then
+					local ij = (v == true)
+					if G_GET("MCP_INFJUMP_CONN") then
+						pcall(function() G_GET("MCP_INFJUMP_CONN"):Disconnect() end)
+						G_SET("MCP_INFJUMP_CONN", nil)
+					end
+					if ij then
+						local uis = game:GetService("UserInputService")
+						G_SET("MCP_INFJUMP_CONN", uis.JumpRequest:Connect(function()
+							if LocalPlayer and LocalPlayer.Character then
+								local h = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+								if h then h:ChangeState(Enum.HumanoidStateType.Jumping) end
+							end
+						end))
+					end
+					applied[k] = ij
+				else
+					pcall(function()
+						prev[k] = hum[k]
+						hum[k] = v
+						applied[k] = hum[k]
+					end)
+				end
+			end
+			local dur = tonumber(args.duration) or 0
+			if dur > 0 then
+				task.delay(dur, function()
+					for k, pv in pairs(prev) do
+						pcall(function() hum[k] = pv end)
+					end
+					if applied.Noclip then
+						if G_GET("MCP_NOCLIP_CONN") then
+							pcall(function() G_GET("MCP_NOCLIP_CONN"):Disconnect() end)
+							G_SET("MCP_NOCLIP_CONN", nil)
+						end
+						for part, canCol in pairs(prevNoclip) do
+							pcall(function() part.CanCollide = canCol end)
+						end
+					end
+					if applied.InfiniteJump and G_GET("MCP_INFJUMP_CONN") then
+						pcall(function() G_GET("MCP_INFJUMP_CONN"):Disconnect() end)
+						G_SET("MCP_INFJUMP_CONN", nil)
+					end
+				end)
+			end
+			return { success = true, applied = applied, duration = dur }
+		end
+	end
+
+	local a = args.action or "speed"
 	if a == "noclip" then
-		local state = args.state or true
+		local state = args.state ~= false
 		for _, part in ipairs(LocalPlayer.Character:GetDescendants()) do
 			if part:IsA("BasePart") then
 				part.CanCollide = not state
@@ -1618,26 +2016,20 @@ local function handleStateBypass(args)
 		return { success = true }
 	end
 	if a == "teleport" then
-		local hrp = LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-		if not hrp then
-			return { success = false, error = "No HRP" }
-		end
-		local c = args.coordinates or { x = 0, y = 0, z = 0 }
-		hrp.CFrame = CFrame.new(Vector3.new(c.x, c.y, c.z))
-		return { success = true }
+		return handleTeleport(args)
 	end
 	return { success = false, error = "Unknown action" }
 end
 local function handleInputSim(args)
 	local a = args.action or "mouse_click"
 	if a == "key_press" then
-		local key = args.key or ""
+		local key = args.key_code or args.key or ""
 		if key == "" then
-			return { success = false, error = "key required" }
+			return { success = false, error = "key_code required" }
 		end
 		local vk = Enum.KeyCode[key]
 		if not vk then
-			return { success = false, error = "Unknown key" }
+			return { success = false, error = "Unknown key: " .. tostring(key) }
 		end
 		if VirtualInputManager then
 			pcall(function()
@@ -1645,20 +2037,23 @@ local function handleInputSim(args)
 				task.wait(0.03)
 				VirtualInputManager:SendKeyEvent(false, vk, false, game)
 			end)
+			return { success = true, key = key }
 		end
-		return { success = true, key = key }
+		return { success = false, error = "VirtualInputManager not available" }
 	end
 	if a == "mouse_click" then
-		pcall(function()
-			local m = LocalPlayer:GetMouse()
-			m.Button1Down = true
-			task.wait(0.05)
-			m.Button1Down = false
-		end)
-		return { success = true }
+		if VirtualInputManager then
+			pcall(function()
+				VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 0)
+				task.wait(0.03)
+				VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 0)
+			end)
+			return { success = true }
+		end
+		return { success = false, error = "VirtualInputManager not available" }
 	end
 	if a == "char_move" or a == "character_motion_controller" then
-		if not LocalPlayer.Character then
+		if not LocalPlayer or not LocalPlayer.Character then
 			return { success = false, error = "No character" }
 		end
 		local hum = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
@@ -1673,13 +2068,19 @@ local function handleInputSim(args)
 		local y = args.target_y or (args.target_position and args.target_position.y) or hrp.Position.Y
 		local z = args.target_z or (args.target_position and args.target_position.z) or hrp.Position.Z
 
-		-- Use natural walking via Humanoid:MoveTo
+		if args.sprint and VirtualInputManager then
+			pcall(function() VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.LeftShift, false, game) end)
+		end
+
 		hum:MoveTo(Vector3.new(x, y, z))
 
-		if args.jump_at_end or args.jump then
+		if args.sprint or args.jump_at_end or args.jump then
 			local conn
 			conn = hum.MoveToFinished:Connect(function(reached)
-				if reached then
+				if args.sprint and VirtualInputManager then
+					pcall(function() VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.LeftShift, false, game) end)
+				end
+				if reached and (args.jump_at_end or args.jump) then
 					hum.Jump = true
 				end
 				if conn then
@@ -1688,19 +2089,22 @@ local function handleInputSim(args)
 			end)
 		end
 
-		return { success = true, action = "moving" }
+		return { success = true, action = "moving", target = { x = x, y = y, z = z } }
 	end
 	return { success = false, error = "Unknown input action" }
 end
 local function handleSandboxExec(args)
-	setthreadidentity(8)
+	pcall(setthreadidentity, 8)
 	local code = args.code or ""
 	if code == "" then
 		return { success = false, error = "code required" }
 	end
-	local ok, fn = pcall(safeLoad, code)
+	local ok, fn, compileErr = pcall(safeLoad, code)
 	if not ok then
 		return { success = false, error = "Compile: " .. tostring(fn) }
+	end
+	if type(fn) ~= "function" then
+		return { success = false, error = "Compile: " .. tostring(compileErr or fn) }
 	end
 	local ok2, r = pcall(fn)
 	if not ok2 then
@@ -1991,7 +2395,7 @@ local function handleMetatableSeer(args)
 	for _, m in ipairs(methods) do
 		result[m] = mt[m] ~= nil
 	end
-	return { success = true, hasMetatable = true, metamethods = result, isReadonly = isreadonly(mt) }
+	return { success = true, hasMetatable = true, metamethods = result, isReadonly = (type(isreadonly) == "function" and isreadonly(mt)) or false }
 end
 
 local function handleMetatableModifier(args)
@@ -2027,9 +2431,9 @@ end
 
 local function handleFuncInterceptor(args)
 	local action = args.action or "install"
-	local funcPath = args.function_path or ""
+	local funcPath = args.function_path or args.target or ""
 	if funcPath == "" then
-		return { success = false, error = "function_path required" }
+		return { success = false, error = "target or function_path required" }
 	end
 	local target
 	local isInstance = false
@@ -2049,21 +2453,40 @@ local function handleFuncInterceptor(args)
 	if not target then
 		return { success = false, error = "Cannot resolve: " .. funcPath }
 	end
-	local hookCode = args.hook_code or ""
+	local hookCode = args.hook_code or args.callback_source or ""
 	local hookFn = nil
 	if hookCode ~= "" then
-		local ok3, compiled = pcall(safeLoad, hookCode)
-		if not ok3 then
-			return { success = false, error = "Failed to compile hook: " .. tostring(compiled) }
+		local ok3, compiled, cErr = pcall(safeLoad, hookCode)
+		if not ok3 or type(compiled) ~= "function" then
+			return { success = false, error = "Failed to compile hook: " .. tostring(cErr or compiled) }
 		end
 		hookFn = compiled
 	end
 	if action == "install" and hookFn then
-		local ok4, orig = pcall(hookfunction, target, hookFn)
-		if not ok4 then
-			return { success = false, error = "hookfunction not supported: " .. tostring(orig) }
+		if type(hookfunction) ~= "function" then
+			return { success = false, error = "hookfunction not supported" }
 		end
-		return { success = true, action = "installed", hasOriginal = orig ~= nil }
+		local hookType = args.hook_type or "replace"
+		local origRef
+		local wrapper = hookFn
+		if hookType == "pre" then
+			wrapper = function(...)
+				pcall(hookFn, ...)
+				return origRef(...)
+			end
+		elseif hookType == "post" then
+			wrapper = function(...)
+				local rets = { origRef(...) }
+				pcall(hookFn, rets, ...)
+				return table.unpack(rets)
+			end
+		end
+		local ok4, orig = pcall(hookfunction, target, type(newcclosure) == "function" and newcclosure(wrapper) or wrapper)
+		if not ok4 then
+			return { success = false, error = "hookfunction failed: " .. tostring(orig) }
+		end
+		origRef = orig
+		return { success = true, action = "installed", hookType = hookType, hasOriginal = orig ~= nil }
 	end
 	if action == "remove" then
 		return { success = true, action = "removed", note = "Hook removal requires original reference, use with care" }
@@ -2108,6 +2531,7 @@ end
 
 local function handleRegistryScan(args)
 	local filter = (args.filter_key or ""):lower()
+	local filterType = (args.filter_type or "all"):lower()
 	local max = args.max_results or 200
 	local ok, reg = pcall(getreg)
 	if not ok then
@@ -2120,7 +2544,9 @@ local function handleRegistryScan(args)
 			break
 		end
 		local ks = tostring(k)
-		if filter == "" or ks:lower():find(filter, 1, true) then
+		local vt = typeof(v):lower()
+		local typeOk = (filterType == "" or filterType == "all" or vt:find(filterType, 1, true))
+		if typeOk and (filter == "" or ks:lower():find(filter, 1, true)) then
 			table.insert(results, { key = ks, valueType = typeof(v) })
 			count = count + 1
 		end
@@ -2129,8 +2555,8 @@ local function handleRegistryScan(args)
 end
 
 local function handleGCScan(args)
-	local includeTables = args.include_tables or false
-	local filterType = args.filter_type or ""
+	local filterType = (args.filter_type or "all"):lower()
+	local includeTables = args.include_tables or (filterType == "table" or filterType == "all")
 	local max = args.max_results or 200
 	local ok, objects = pcall(function()
 		return getgc(includeTables)
@@ -2145,7 +2571,7 @@ local function handleGCScan(args)
 			break
 		end
 		local vt = typeof(v)
-		if filterType == "" or vt:find(filterType, 1, true) then
+		if filterType == "" or filterType == "all" or vt:lower():find(filterType, 1, true) then
 			table.insert(results, { type = vt, ref = tostring(v):sub(1, 80) })
 			count = count + 1
 		end
@@ -2154,9 +2580,9 @@ local function handleGCScan(args)
 end
 
 local function handleClosureInspect(args)
-	local path = args.closure_path or ""
+	local path = args.closure_path or args.function_ref or args.function_path or ""
 	if path == "" then
-		return { success = false, error = "closure_path required" }
+		return { success = false, error = "function_ref or closure_path required" }
 	end
 	local ok, fn = pcall(safeLoad, "return " .. path)
 	if not ok or type(fn) ~= "function" then
@@ -2168,23 +2594,32 @@ local function handleClosureInspect(args)
 	end
 	local upvalues = {}
 	pcall(function()
-		local names = debug and debug.getupvalues or {}
-		for i = 1, 100 do
-			local n, v = debug.getupvalue(resolved, i)
-			if not n then
-				break
+		local getupvs = (debug and rawget(debug, "getupvalues")) or getupvalues
+		if type(getupvs) == "function" then
+			for i, v in pairs(getupvs(resolved)) do
+				table.insert(upvalues, { index = i, valueType = typeof(v), preview = tostring(v):sub(1, 60) })
 			end
-			table.insert(upvalues, { name = n, valueType = typeof(v) })
+		elseif debug and rawget(debug, "getupvalue") then
+			for i = 1, 100 do
+				local n, v = debug.getupvalue(resolved, i)
+				if not n then break end
+				table.insert(upvalues, { name = n, valueType = typeof(v) })
+			end
 		end
 	end)
 	local constants = {}
 	pcall(function()
-		for i = 1, 100 do
-			local n, v = debug.getconstant(resolved, i)
-			if not n then
-				break
+		local getconsts = (debug and rawget(debug, "getconstants")) or getconstants
+		if type(getconsts) == "function" then
+			for i, v in pairs(getconsts(resolved)) do
+				table.insert(constants, { index = i, valueType = typeof(v), value = tostring(v):sub(1, 60) })
 			end
-			table.insert(constants, { index = n, valueType = typeof(v) })
+		elseif debug and rawget(debug, "getconstant") then
+			for i = 1, 100 do
+				local n, v = debug.getconstant(resolved, i)
+				if not n then break end
+				table.insert(constants, { index = n, valueType = typeof(v) })
+			end
 		end
 	end)
 	return {
@@ -2239,9 +2674,9 @@ local function handleDumpConstants(args)
 end
 
 local function handleDebugInfo(args)
-	local path = args.function_path or ""
+	local path = args.function_path or args.function_ref or args.closure_path or ""
 	if path == "" then
-		return { success = false, error = "function_path required" }
+		return { success = false, error = "function_ref or function_path required" }
 	end
 	local ok, fn = pcall(safeLoad, "return " .. path)
 	if not ok or type(fn) ~= "function" then
@@ -2687,10 +3122,11 @@ local function handleRemoteSpy(args)
 	end
 
 	if action == "block" then
-		local p = args.remoteName or args.remote_paths
+		local p = args.remoteName or args.remote_paths or args.remote_path
+		if not p then return { success = false, error = "remote_paths or remote_path required" } end
 		if type(p) == "table" then
 			for _, path in ipairs(p) do
-				spyBlocklist[path] = true
+				if path then spyBlocklist[path] = true end
 			end
 			return { success = true, blocked = p }
 		end
@@ -2699,10 +3135,11 @@ local function handleRemoteSpy(args)
 	end
 
 	if action == "unblock" then
-		local p = args.remoteName or args.remote_paths
+		local p = args.remoteName or args.remote_paths or args.remote_path
+		if not p then return { success = false, error = "remote_paths or remote_path required" } end
 		if type(p) == "table" then
 			for _, path in ipairs(p) do
-				spyBlocklist[path] = nil
+				if path then spyBlocklist[path] = nil end
 			end
 			return { success = true, unblocked = p }
 		end
@@ -2727,10 +3164,11 @@ local function handleRemoteSpy(args)
 	end
 
 	if action == "ignore" then
-		local p = args.remoteName or args.remote_paths
+		local p = args.remoteName or args.remote_paths or args.remote_path
+		if not p then return { success = false, error = "remote_paths or remote_path required" } end
 		if type(p) == "table" then
 			for _, path in ipairs(p) do
-				spyBlacklist[path] = true
+				if path then spyBlacklist[path] = true end
 			end
 			return { success = true, ignored = p }
 		end
@@ -2739,10 +3177,11 @@ local function handleRemoteSpy(args)
 	end
 
 	if action == "unignore" then
-		local p = args.remoteName or args.remote_paths
+		local p = args.remoteName or args.remote_paths or args.remote_path
+		if not p then return { success = false, error = "remote_paths or remote_path required" } end
 		if type(p) == "table" then
 			for _, path in ipairs(p) do
-				spyBlacklist[path] = nil
+				if path then spyBlacklist[path] = nil end
 			end
 			return { success = true, unignored = p }
 		end
@@ -2819,21 +3258,21 @@ local function handleRemoteSpy(args)
 
 		local gmt = getrawmetatable(game)
 		if unhook then
-			if gmt and gmt.__namecall then
+			if gmt and gmt.__namecall and hooks.Namecall then
 				pcall(unhook, gmt.__namecall, hooks.Namecall)
 			end
-			pcall(unhook, Instance.new("RemoteEvent").FireServer, hooks.FireServer)
-			pcall(unhook, Instance.new("RemoteFunction").InvokeServer, hooks.InvokeServer)
-			pcall(unhook, Instance.new("UnreliableRemoteEvent").FireServer, hooks.UnreliableFireServer)
+			if hooks.FireServer then pcall(unhook, Instance.new("RemoteEvent").FireServer, hooks.FireServer) end
+			if hooks.InvokeServer then pcall(unhook, Instance.new("RemoteFunction").InvokeServer, hooks.InvokeServer) end
+			if hooks.UnreliableFireServer then pcall(unhook, Instance.new("UnreliableRemoteEvent").FireServer, hooks.UnreliableFireServer) end
 		else
-			if hookmetamethod then
+			if hookmetamethod and hooks.Namecall then
 				pcall(hookmetamethod, game, "__namecall", hooks.Namecall)
-			elseif gmt and gmt.__namecall then
+			elseif gmt and gmt.__namecall and hooks.Namecall then
 				pcall(hookfunction, gmt.__namecall, hooks.Namecall)
 			end
-			pcall(hookfunction, Instance.new("RemoteEvent").FireServer, hooks.FireServer)
-			pcall(hookfunction, Instance.new("RemoteFunction").InvokeServer, hooks.InvokeServer)
-			pcall(hookfunction, Instance.new("UnreliableRemoteEvent").FireServer, hooks.UnreliableFireServer)
+			if hooks.FireServer then pcall(hookfunction, Instance.new("RemoteEvent").FireServer, hooks.FireServer) end
+			if hooks.InvokeServer then pcall(hookfunction, Instance.new("RemoteFunction").InvokeServer, hooks.InvokeServer) end
+			if hooks.UnreliableFireServer then pcall(hookfunction, Instance.new("UnreliableRemoteEvent").FireServer, hooks.UnreliableFireServer) end
 		end
 
 		G_SET("MCP_SPY_ACTIVE", false)
@@ -2850,10 +3289,10 @@ local function handleRemoteSpy(args)
 end
 
 local function handleInstanceComparer(args)
-	local a = args.instance_a or ""
-	local b = args.instance_b or ""
+	local a = args.path_a or args.instance_a or ""
+	local b = args.path_b or args.instance_b or ""
 	if a == "" or b == "" then
-		return { success = false, error = "instance_a and instance_b required" }
+		return { success = false, error = "path_a and path_b required" }
 	end
 	local instA = resolvePath(a)
 	local instB = resolvePath(b)
@@ -2917,7 +3356,17 @@ local function handlePropertySeeker(args)
 		local ok, val = pcall(function()
 			return inst[propName]
 		end)
-		if ok and (propValue == nil or val == propValue) then
+		local matched = false
+		if ok then
+			if propValue == nil then
+				matched = true
+			elseif val == propValue or tostring(val) == tostring(propValue) then
+				matched = true
+			elseif typeof(val) == "EnumItem" and val.Name == tostring(propValue) then
+				matched = true
+			end
+		end
+		if matched then
 			table.insert(
 				results,
 				{ Name = inst.Name, ClassName = inst.ClassName, Path = getFullPath(inst), value = tostring(val) }
@@ -2960,14 +3409,14 @@ local function handleDataModelExplore(args)
 end
 
 local function handleHumanoidState(args)
-	local path = args.character_path or ""
+	local path = args.humanoid_path or args.character_path or ""
 	local hum
 	if path ~= "" then
 		local inst, err = resolvePath(path)
 		if not inst then
 			return { success = false, error = err }
 		end
-		hum = inst:FindFirstChildOfClass("Humanoid")
+		hum = inst:IsA("Humanoid") and inst or inst:FindFirstChildOfClass("Humanoid")
 	elseif LocalPlayer and LocalPlayer.Character then
 		hum = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
 	end
@@ -2989,17 +3438,34 @@ end
 
 local function handleInteractAllPrompts(args)
 	local maxPrompts = args.max_prompts or 50
+	local range = tonumber(args.range)
+	local hrpPos = nil
+	if range and LocalPlayer and LocalPlayer.Character then
+		local hrp = LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if hrp then hrpPos = hrp.Position end
+	end
 	local scope, err = resolvePath(args.scope or 'game:GetService("Workspace")')
 	if not scope then
 		return { success = false, error = err }
 	end
 	local count = 0
+	local function inRange(inst)
+		if not range or not hrpPos then return true end
+		local ok, cf = pcall(function() return inst.Parent:GetPivot() end)
+		if ok and cf then
+			return (cf.Position - hrpPos).Magnitude <= range
+		end
+		return true
+	end
 	local function walk(inst)
 		if count >= maxPrompts then
 			return
 		end
-		if inst:IsA("ProximityPrompt") then
+		if inst:IsA("ProximityPrompt") and type(fireproximityprompt) == "function" and inRange(inst) then
 			pcall(fireproximityprompt, inst)
+			count = count + 1
+		elseif inst:IsA("ClickDetector") and type(fireclickdetector) == "function" and inRange(inst) then
+			pcall(fireclickdetector, inst)
 			count = count + 1
 		end
 		for _, c in ipairs(inst:GetChildren()) do
@@ -3011,7 +3477,7 @@ local function handleInteractAllPrompts(args)
 end
 
 local function handleGuiButtonClick(args)
-	local path = args.button_path or ""
+	local path = args.button_path or args.target_path or args.path or ""
 	if path ~= "" then
 		local inst, err = resolvePath(path)
 		if not inst then
@@ -3066,90 +3532,95 @@ local function handleMouseMove(args)
 end
 
 local function handleMouseButton(args)
-	local action = args.action or "click"
-	local button = Enum.UserInputType.MouseButton1
-	if args.button == "right" then
-		button = Enum.UserInputType.MouseButton2
-	elseif args.button == "middle" then
-		button = Enum.UserInputType.MouseButton3
+	local action = tostring(args.action or "click"):lower()
+	local btnRaw = tostring(args.button or "LeftButton"):lower()
+	local btnCode = 0
+	if btnRaw:find("right") or btnRaw == "2" then
+		btnCode = 1
+	elseif btnRaw:find("middle") or btnRaw == "3" then
+		btnCode = 2
+	end
+	local x = tonumber(args.x) or 0
+	local y = tonumber(args.y) or 0
+	if not VirtualInputManager then
+		return { success = false, error = "VirtualInputManager not available" }
+	end
+	if args.x ~= nil and args.y ~= nil then
+		pcall(function() VirtualInputManager:SendMouseMoveEvent(x, y, game) end)
 	end
 	if action == "click" then
-		if VirtualInputManager then
-			pcall(function()
-				VirtualInputManager:SendMouseButtonEvent(0, 0, button, true, game, 0)
-				task.wait(0.03)
-				VirtualInputManager:SendMouseButtonEvent(0, 0, button, false, game, 0)
-			end)
-			return { success = true }
-		end
 		pcall(function()
-			local m = LocalPlayer:GetMouse()
-			m.Button1Down = true
-			task.wait(0.05)
-			m.Button1Down = false
+			VirtualInputManager:SendMouseButtonEvent(x, y, btnCode, true, game, 0)
+			task.wait(0.03)
+			VirtualInputManager:SendMouseButtonEvent(x, y, btnCode, false, game, 0)
 		end)
-		return { success = true }
+		return { success = true, action = "click", button = btnCode, x = x, y = y }
 	end
-	if action == "hold" then
-		if VirtualInputManager then
-			pcall(function()
-				VirtualInputManager:SendMouseButtonEvent(0, 0, button, true, game, 0)
-			end)
-		end
-		return { success = true, holding = true }
+	if action == "hold" or action == "down" then
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(x, y, btnCode, true, game, 0)
+		end)
+		return { success = true, holding = true, button = btnCode }
 	end
-	if action == "release" then
-		if VirtualInputManager then
-			pcall(function()
-				VirtualInputManager:SendMouseButtonEvent(0, 0, button, false, game, 0)
-			end)
-		end
-		return { success = true, holding = false }
+	if action == "release" or action == "up" then
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(x, y, btnCode, false, game, 0)
+		end)
+		return { success = true, holding = false, button = btnCode }
 	end
-	return { success = false, error = "Unknown action" }
+	return { success = false, error = "Unknown action: " .. action }
 end
 
 local function handleScrollWheel(args)
-	local scrollX = args.scroll_x or 0
-	local scrollY = args.scroll_y or 0
+	local scrollX = tonumber(args.scroll_x) or 0
+	local scrollY = tonumber(args.scroll_y) or tonumber(args.delta) or 0
 	if VirtualInputManager then
 		pcall(function()
 			VirtualInputManager:SendScrollWheelEvent(0, 0, scrollX, scrollY, game)
 		end)
-		return { success = true }
+		return { success = true, delta = scrollY }
 	end
 	return { success = false, error = "VirtualInputManager not available" }
 end
 
 local function handleKeyHold(args)
-	local action = args.action or "press"
-	local key = args.key or ""
+	local key = args.key_code or args.key or ""
 	if key == "" then
-		return { success = false, error = "key required" }
+		return { success = false, error = "key_code required" }
 	end
 	local vk = Enum.KeyCode[key]
 	if not vk then
-		return { success = false, error = "Unknown key: " .. key }
+		return { success = false, error = "Unknown key: " .. tostring(key) }
 	end
-	if VirtualInputManager then
-		if action == "press" then
-			pcall(function()
-				VirtualInputManager:SendKeyEvent(true, vk, false, game)
-				task.wait(0.03)
-				VirtualInputManager:SendKeyEvent(false, vk, false, game)
-			end)
-		elseif action == "hold" then
-			pcall(function()
-				VirtualInputManager:SendKeyEvent(true, vk, false, game)
-			end)
-		elseif action == "release" then
-			pcall(function()
-				VirtualInputManager:SendKeyEvent(false, vk, false, game)
-			end)
-		end
-		return { success = true, action = action, key = key }
+	if not VirtualInputManager then
+		return { success = false, error = "VirtualInputManager not available" }
 	end
-	return { success = false, error = "VirtualInputManager not available" }
+	local durMs = tonumber(args.duration_ms)
+	if durMs and durMs > 0 then
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, vk, false, game)
+			task.wait(math.min(durMs / 1000, 30))
+			VirtualInputManager:SendKeyEvent(false, vk, false, game)
+		end)
+		return { success = true, action = "held", key = key, duration_ms = durMs }
+	end
+	local action = args.action or "press"
+	if action == "press" then
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, vk, false, game)
+			task.wait(0.03)
+			VirtualInputManager:SendKeyEvent(false, vk, false, game)
+		end)
+	elseif action == "hold" then
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, vk, false, game)
+		end)
+	elseif action == "release" then
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(false, vk, false, game)
+		end)
+	end
+	return { success = true, action = action, key = key }
 end
 
 local function handleTextType(args)
@@ -3157,24 +3628,39 @@ local function handleTextType(args)
 	if text == "" then
 		return { success = false, error = "text required" }
 	end
-	if VirtualInputManager then
-		for i = 1, #text do
-			local char = text:sub(i, i)
-			pcall(function()
-				for _, v in pairs(Enum.KeyCode:GetEnumItems()) do
-					if v.Name == char or v.Name == "Key" .. char then
-						VirtualInputManager:SendKeyEvent(true, v, false, game)
-						task.wait(0.02)
-						VirtualInputManager:SendKeyEvent(false, v, false, game)
-						break
-					end
-				end
-			end)
-			task.wait(0.01)
-		end
-		return { success = true, typed = #text }
+	if not VirtualInputManager then
+		return { success = false, error = "VirtualInputManager not available" }
 	end
-	return { success = false, error = "VirtualInputManager not available" }
+	local digitMap = {
+		["0"] = "Zero", ["1"] = "One", ["2"] = "Two", ["3"] = "Three", ["4"] = "Four",
+		["5"] = "Five", ["6"] = "Six", ["7"] = "Seven", ["8"] = "Eight", ["9"] = "Nine",
+		[" "] = "Space", ["."] = "Period", [","] = "Comma", ["-"] = "Minus", ["="] = "Equals",
+		["/"] = "Slash", [";"] = "Semicolon", ["'"] = "Quote", ["\n"] = "Return",
+	}
+	for i = 1, #text do
+		local char = text:sub(i, i)
+		local keyName = digitMap[char] or char:upper()
+		local vk = Enum.KeyCode[keyName]
+		if vk then
+			local needShift = char:match("%u") ~= nil
+			pcall(function()
+				if needShift then VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.LeftShift, false, game) end
+				VirtualInputManager:SendKeyEvent(true, vk, false, game)
+				task.wait(0.02)
+				VirtualInputManager:SendKeyEvent(false, vk, false, game)
+				if needShift then VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.LeftShift, false, game) end
+			end)
+		end
+		task.wait(0.01)
+	end
+	if args.press_enter_after then
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
+			task.wait(0.02)
+			VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
+		end)
+	end
+	return { success = true, typed = #text, enter = args.press_enter_after == true }
 end
 
 local function handleCameraControl(args)
@@ -3200,25 +3686,54 @@ local function handleCameraControl(args)
 		end
 		return { success = true }
 	end
-	return { success = false, error = "Unknown action" }
+	if action == "set_fov" then
+		local fov = tonumber(args.target_fov) or 70
+		workspaceCam.FieldOfView = math.clamp(fov, 1, 120)
+		return { success = true, fieldOfView = workspaceCam.FieldOfView }
+	end
+	if action == "first_person" then
+		if LocalPlayer then
+			LocalPlayer.CameraMode = Enum.CameraMode.LockFirstPerson
+		end
+		return { success = true, mode = "first_person" }
+	end
+	if action == "third_person" or action == "unlock" then
+		if LocalPlayer then
+			LocalPlayer.CameraMode = Enum.CameraMode.Classic
+		end
+		workspaceCam.CameraType = Enum.CameraType.Custom
+		return { success = true, mode = action }
+	end
+	if action == "lock" then
+		workspaceCam.CameraType = Enum.CameraType.Scriptable
+		return { success = true, mode = "lock" }
+	end
+	return { success = false, error = "Unknown action: " .. tostring(action) }
 end
 
 local function handleScreenText(args)
 	local maxText = args.max_results or 50
+	local onlyVisible = args.only_visible == true
+	local patternFilter = args.pattern_filter or ""
 	local results = {}
 	local function scan(inst)
 		if #results >= maxText then
 			return
 		end
 		if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
-			table.insert(results, {
-				Name = inst.Name,
-				Path = getFullPath(inst),
-				text = inst.Text,
-				textColor = tostring(inst.TextColor3),
-				visible = inst.Visible,
-				position = tostring(inst.Position),
-			})
+			local txt = inst.Text or ""
+			local visOk = (not onlyVisible) or inst.Visible
+			local patOk = patternFilter == "" or pcall(string.find, txt, patternFilter) and txt:find(patternFilter) ~= nil
+			if visOk and patOk then
+				table.insert(results, {
+					Name = inst.Name,
+					Path = getFullPath(inst),
+					text = txt,
+					textColor = tostring(inst.TextColor3),
+					visible = inst.Visible,
+					position = tostring(inst.Position),
+				})
+			end
 		end
 		for _, c in ipairs(inst:GetChildren()) do
 			scan(c)
@@ -3231,45 +3746,152 @@ local function handleScreenText(args)
 	return { success = true, count = #results, texts = results }
 end
 
-local function handleNotificationHide()
-	pcall(function()
-		for _, c in ipairs(gethui():GetDescendants()) do
-			if c:IsA("Notification") or c.Name:find("Notification") then
-				c:Destroy()
+local function handleNotificationHide(args)
+	local action = (args and args.action) or "destroy"
+	local found = {}
+	local roots = { gethui(), CoreGui }
+	if LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui") then
+		table.insert(roots, LocalPlayer.PlayerGui)
+	end
+	for _, root in ipairs(roots) do
+		pcall(function()
+			for _, c in ipairs(root:GetDescendants()) do
+				if c:IsA("Notification") or c.Name:find("Notification") or c.Name:find("Toast") then
+					table.insert(found, { Name = c.Name, Path = getFullPath(c) })
+					if action == "destroy" then
+						pcall(function() c:Destroy() end)
+					elseif action == "hide" and c:IsA("GuiObject") then
+						c.Visible = false
+					elseif action == "show" and c:IsA("GuiObject") then
+						c.Visible = true
+					end
+				end
 			end
-		end
-	end)
-	return { success = true }
+		end)
+	end
+	return { success = true, action = action, count = #found, items = found }
 end
 
 local function handleESP(args)
-	local action = args.action or "toggle"
-	local targetClass = args.target_class or "Player"
-	local state = args.state
-	if state == nil then
-		state = (action == "enable" or action == "toggle")
+	local action = args.action or "create"
+	local espFolder = gethui():FindFirstChild("MCP_ESP_Labels")
+	if not espFolder then
+		espFolder = Instance.new("Folder")
+		espFolder.Name = "MCP_ESP_Labels"
+		espFolder.Parent = gethui()
 	end
-	return {
-		success = true,
-		message = "ESP requires Drawing lib, check executor support",
-		action = action,
-		class = targetClass,
-		enabled = state,
-	}
+	if action == "remove_all" then
+		espFolder:ClearAllChildren()
+		return { success = true, action = "remove_all" }
+	end
+	local id = tostring(args.target_identifier or "")
+	if id == "" then
+		return { success = false, error = "target_identifier required" }
+	end
+	if action == "remove" then
+		local existing = espFolder:FindFirstChild("ESP_" .. id)
+		if existing then existing:Destroy() end
+		return { success = true, action = "remove", target = id }
+	end
+	local adornee = resolvePath(id)
+	if not adornee then
+		local p = Players:FindFirstChild(id)
+		if p and p.Character then
+			adornee = p.Character:FindFirstChild("Head") or p.Character:FindFirstChild("HumanoidRootPart") or p.Character
+		end
+	end
+	if not adornee then
+		return { success = false, error = "ESP target not found: " .. id }
+	end
+	local labelText = args.label_text or adornee.Name
+	local bb = espFolder:FindFirstChild("ESP_" .. id)
+	if not bb then
+		bb = Instance.new("BillboardGui")
+		bb.Name = "ESP_" .. id
+		bb.AlwaysOnTop = true
+		bb.Size = UDim2.new(0, 140, 0, 32)
+		bb.StudsOffset = Vector3.new(0, 3, 0)
+		local lbl = Instance.new("TextLabel")
+		lbl.Name = "Label"
+		lbl.Size = UDim2.new(1, 0, 1, 0)
+		lbl.BackgroundTransparency = 1
+		lbl.TextColor3 = Color3.fromRGB(0, 240, 255)
+		lbl.TextStrokeTransparency = 0.3
+		lbl.TextScaled = true
+		lbl.Parent = bb
+		bb.Parent = espFolder
+	end
+	bb.Adornee = adornee
+	local lbl = bb:FindFirstChild("Label")
+	if lbl then lbl.Text = labelText end
+	return { success = true, action = action, target = getFullPath(adornee), label = labelText }
 end
 
 local function handleChatSystem(args)
 	local action = args.action or "say"
-	if action == "say" and LocalPlayer then
-		local msg = args.message or ""
-		if msg ~= "" then
-			pcall(function()
-				LocalPlayer:Chat(msg)
-			end)
-			return { success = true, message = msg }
-		end
+	local msg = args.message_text or args.message or args.text or ""
+	if action == "disable_chat" or action == "enable_chat" then
+		local ok = pcall(function()
+			game:GetService("StarterGui"):SetCoreGuiEnabled(Enum.CoreGuiType.Chat, action == "enable_chat")
+		end)
+		return { success = ok, action = action }
 	end
-	return { success = false, error = "Cannot chat" }
+	if action == "set_bubble_chat" then
+		local ok = pcall(function()
+			local tcs = game:GetService("TextChatService")
+			if tcs and tcs:FindFirstChild("BubbleChatConfiguration") then
+				tcs.BubbleChatConfiguration.Enabled = args.enabled ~= false
+			end
+		end)
+		return { success = ok, action = action }
+	end
+	if action == "send_system_message" then
+		if msg == "" then return { success = false, error = "message_text required" } end
+		local ok = pcall(function()
+			local tcs = game:GetService("TextChatService")
+			local channels = tcs and tcs:FindFirstChild("TextChannels")
+			local sysCh = channels and (channels:FindFirstChild("RBXSystem") or channels:FindFirstChild("RBXGeneral"))
+			if sysCh and sysCh.DisplaySystemMessage then
+				sysCh:DisplaySystemMessage(msg)
+			else
+				game:GetService("StarterGui"):SetCore("ChatMakeSystemMessage", { Text = msg })
+			end
+		end)
+		return { success = ok, action = action, message = msg }
+	end
+	if msg == "" then
+		return { success = false, error = "message_text required" }
+	end
+	local sent = false
+	pcall(function()
+		local tcs = game:GetService("TextChatService")
+		if tcs and tcs.ChatVersion == Enum.ChatVersion.TextChatService then
+			local channels = tcs:FindFirstChild("TextChannels")
+			local ch = channels and (channels:FindFirstChild("RBXGeneral") or channels:GetChildren()[1])
+			if ch and ch.SendAsync then
+				ch:SendAsync(msg)
+				sent = true
+			end
+		end
+	end)
+	if not sent then
+		pcall(function()
+			local rs = game:GetService("ReplicatedStorage")
+			local legacy = rs:FindFirstChild("DefaultChatSystemChatEvents")
+			local sayReq = legacy and legacy:FindFirstChild("SayMessageRequest")
+			if sayReq then
+				sayReq:FireServer(msg, "All")
+				sent = true
+			elseif LocalPlayer then
+				LocalPlayer:Chat(msg)
+				sent = true
+			end
+		end)
+	end
+	if sent then
+		return { success = true, action = action, message = msg }
+	end
+	return { success = false, error = "Cannot send chat message" }
 end
 
 local function handleUiChangeWatcher(args)
@@ -3532,10 +4154,8 @@ local function handleDisableAntiCheat(args)
 							return nil
 						end
 					end
-					if method == "Disconnect" and self ~= nil then
-						if type(self) == "userdata" and tostring(self):find("Connection") then
-							return nil
-						end
+					if setnamecallmethod then
+						setnamecallmethod(method)
 					end
 					return oldNamecall(self, ...)
 				end)
@@ -3692,9 +4312,9 @@ local function handleDisableAntiCheat(args)
 					end
 					pcall(function()
 						if VirtualInputManager then
-							VirtualInputManager:SendKeyEvent(true, "W", false, nil)
+							VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.W, false, game)
 							task.wait(0.1)
-							VirtualInputManager:SendKeyEvent(false, "W", false, nil)
+							VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.W, false, game)
 						end
 					end)
 					pcall(function()
@@ -3784,7 +4404,7 @@ local HANDLERS = {
 	["get-script"] = handleScriptSource,
 	["get-remote-handlers"] = handleRemoteConns,
 	["set-player"] = handleStateBypass,
-	["teleport"] = handleStateBypass,
+	["teleport"] = handleTeleport,
 	["bypass-anticheat"] = handleDisableAntiCheat,
 	["find-instances"] = function(a)
 		a.action = "class_collect"
@@ -3876,13 +4496,29 @@ local HANDLERS = {
 		a.action = "list"
 		return handleFileOp(a)
 	end,
-	["get-hidden-property"] = handleHiddenProp,
-	["set-hidden-property"] = handleHiddenProp,
-	["set-scriptable"] = handleHiddenProp,
+	["get-hidden-property"] = function(a)
+		a.action = "get"
+		return handleHiddenProp(a)
+	end,
+	["set-hidden-property"] = function(a)
+		a.action = "set"
+		return handleHiddenProp(a)
+	end,
+	["set-scriptable"] = function(a)
+		a.action = "make_scriptable"
+		return handleHiddenProp(a)
+	end,
 	["modify-local-player"] = handleStateBypass,
-	["teleport-player"] = handleStateBypass,
-	["press-key"] = handleInputSim,
-	["click-mouse"] = handleInputSim,
+	["teleport-player"] = handleTeleport,
+	["press-key"] = function(a)
+		a.action = "key_press"
+		return handleInputSim(a)
+	end,
+	["click-mouse"] = function(a)
+		a.action = "click"
+		return handleMouseButton(a)
+	end,
+	["hold-mouse"] = handleMouseButton,
 	["move-character"] = function(a)
 		a.action = "char_move"
 		return handleInputSim(a)
@@ -3942,14 +4578,34 @@ local HANDLERS = {
 	["interact-prompts"] = handleInteractAllPrompts,
 	["click-button"] = handleGuiButtonClick,
 	["fire-signal"] = function(a)
-		if a.signal_path then
-			local inst = resolvePath(a.signal_path)
-			if inst then
-				pcall(firesignal, inst)
-			end
-			return { success = true }
+		local sp = a.signal_path or a.path or ""
+		if sp == "" then
+			return { success = false, error = "signal_path required" }
 		end
-		return { success = false, error = "signal_path required" }
+		if type(firesignal) ~= "function" then
+			return { success = false, error = "firesignal not supported" }
+		end
+		local sig = resolvePath(sp)
+		if sig and typeof(sig) == "Instance" and sig:IsA("GuiButton") then
+			pcall(firesignal, sig.Activated)
+			pcall(firesignal, sig.MouseButton1Click)
+			return { success = true, target = getFullPath(sig) }
+		end
+		if not sig then
+			local parentPath, member = sp:match("^(.+)%.([^.]+)$")
+			if parentPath and member then
+				local parentInst = resolvePath(parentPath)
+				if parentInst then
+					local okS, s = pcall(function() return parentInst[member] end)
+					if okS and s ~= nil then sig = s end
+				end
+			end
+		end
+		if not sig then
+			return { success = false, error = "Signal or instance not found: " .. sp }
+		end
+		local okF, errF = pcall(firesignal, sig)
+		return { success = okF, error = (not okF) and tostring(errF) or nil }
 	end,
 	["move-mouse"] = handleMouseMove,
 	["hold-mouse-button"] = handleMouseButton,
@@ -3970,12 +4626,25 @@ local HANDLERS = {
 		if not cam then
 			return { success = false, error = "No camera" }
 		end
+		if type(a.world_positions) == "table" then
+			local out = {}
+			for _, pos in ipairs(a.world_positions) do
+				local p = Vector3.new(pos.x or 0, pos.y or 0, pos.z or 0)
+				local ok, sp, onScr = pcall(function()
+					return cam:WorldToScreenPoint(p)
+				end)
+				if ok then
+					table.insert(out, { x = pos.x or 0, y = pos.y or 0, z = pos.z or 0, screenX = sp.X, screenY = sp.Y, onScreen = onScr ~= nil and onScr or (sp.Z > 0) })
+				end
+			end
+			return { success = true, count = #out, positions = out }
+		end
 		local p = Vector3.new(a.world_x or 0, a.world_y or 0, a.world_z or 0)
-		local ok, sp = pcall(function()
+		local ok, sp, onScr = pcall(function()
 			return cam:WorldToScreenPoint(p)
 		end)
 		if ok then
-			return { success = true, screenX = sp.X, screenY = sp.Y, onScreen = sp.Z > 0 }
+			return { success = true, screenX = sp.X, screenY = sp.Y, onScreen = onScr ~= nil and onScr or (sp.Z > 0) }
 		end
 		return { success = false, error = "WorldToScreenPoint failed" }
 	end,
@@ -3995,29 +4664,41 @@ local HANDLERS = {
 	["manage-esp"] = handleESP,
 	["send-chat"] = handleChatSystem,
 	["set-properties"] = function(a)
-		local inst = resolvePath(a.instance_path or "")
+		local inst, err = resolvePath(a.target_path or a.instance_path or a.path or "")
 		if not inst then
-			return { success = false, error = "instance_path required" }
+			return { success = false, error = err or "instance_path required" }
 		end
-		local props = a.properties or {}
+		local rawProps = a.property_map or a.properties or a.props
+		local props = type(rawProps) == "table" and rawProps or jsonDecode(rawProps) or {}
+		local applied = {}
+		local errors = {}
 		for k, v in pairs(props) do
-			pcall(function()
-				inst[k] = v
+			local ok, pErr = pcall(function()
+				inst[k] = coercePropValue(v)
 			end)
+			if ok then
+				applied[k] = serialize(inst[k])
+			else
+				errors[k] = tostring(pErr)
+			end
 		end
-		return { success = true, applied = props }
+		return { success = next(errors) == nil or next(applied) ~= nil, applied = applied, errors = next(errors) and errors or nil }
 	end,
 	["create-instance"] = function(a)
 		local cn = a.class_name or "Part"
-		local parent = resolvePath(a.parent_path or 'game:GetService("Workspace")')
+		local parent, pErr = resolvePath(a.parent_path or 'game:GetService("Workspace")')
 		if not parent then
-			return { success = false, error = "Parent not found" }
+			return { success = false, error = pErr or "Parent not found" }
 		end
+		local rawProps = a.property_map or a.properties or a.props
+		local props = type(rawProps) == "table" and rawProps or jsonDecode(rawProps) or {}
 		local ok, ni = pcall(function()
 			local i = Instance.new(cn)
-			local props = a.properties or {}
+			if a.instance_name and a.instance_name ~= "" then
+				i.Name = a.instance_name
+			end
 			for k, v in pairs(props) do
-				i[k] = v
+				pcall(function() i[k] = coercePropValue(v) end)
 			end
 			i.Parent = parent
 			return i
@@ -4028,34 +4709,51 @@ local HANDLERS = {
 		return { success = true, name = ni.Name, path = getFullPath(ni) }
 	end,
 	["destroy-instance"] = function(a)
-		local inst = resolvePath(a.instance_path or "")
-		if not inst then
-			return { success = false, error = "instance_path required" }
+		local paths = {}
+		if type(a.target_paths) == "table" then
+			paths = a.target_paths
+		elseif type(a.target_paths) == "string" then
+			paths = jsonDecode(a.target_paths) or { a.target_paths }
+		elseif a.instance_path or a.target_path or a.path then
+			paths = { a.instance_path or a.target_path or a.path }
 		end
-		pcall(function()
-			inst:Destroy()
-		end)
-		return { success = true }
+		if #paths == 0 then
+			return { success = false, error = "target_paths or instance_path required" }
+		end
+		local destroyed = {}
+		local missing = {}
+		for _, p in ipairs(paths) do
+			local inst = resolvePath(p)
+			if inst then
+				pcall(function() inst:Destroy() end)
+				table.insert(destroyed, p)
+			else
+				table.insert(missing, p)
+			end
+		end
+		return { success = #destroyed > 0, destroyed = destroyed, notFound = #missing > 0 and missing or nil }
 	end,
 	["clone-instance"] = function(a)
-		local inst = resolvePath(a.instance_path or "")
+		local inst, err = resolvePath(a.source_path or a.instance_path or a.target_path or "")
 		if not inst then
-			return { success = false, error = "instance_path required" }
+			return { success = false, error = err or "source_path required" }
 		end
 		local ok, clone = pcall(function()
 			return inst:Clone()
 		end)
-		if not ok then
-			return { success = false, error = "Clone failed" }
+		if not ok or not clone then
+			return { success = false, error = "Clone failed (Archivable may be false)" }
 		end
 		local parent = resolvePath(a.parent_path or "")
 		if parent then
 			clone.Parent = parent
+		elseif inst.Parent then
+			clone.Parent = inst.Parent
 		end
 		return {
 			success = true,
 			clonedName = clone.Name,
-			clonedPath = a.parent_path ~= "" and getFullPath(clone) or "unparented",
+			clonedPath = clone.Parent and getFullPath(clone) or "unparented",
 		}
 	end,
 	["create-folder"] = function(a)
@@ -4067,15 +4765,18 @@ local HANDLERS = {
 		return { success = true, path = p }
 	end,
 	["load-custom-asset"] = function(a)
-		local p = a.path or ""
+		local p = a.file_path or a.path or ""
 		if p == "" then
-			return { success = false, error = "path required" }
+			return { success = false, error = "file_path required" }
+		end
+		if type(getcustomasset) ~= "function" then
+			return { success = false, error = "getcustomasset not supported" }
 		end
 		local ok, asset = pcall(getcustomasset, p)
 		if ok then
 			return { success = true, assetPath = asset }
 		end
-		return { success = false, error = "getcustomasset failed" }
+		return { success = false, error = "getcustomasset failed: " .. tostring(asset) }
 	end,
 	["check-unc"] = function()
 		return { success = true, capabilities = MCP_CAPABILITIES }
@@ -4121,7 +4822,7 @@ local function normalizeTaskArgs(args)
 	-- 1. Automatic camelCase <-> snake_case translation
 	for k, v in pairs(args) do
 		if type(k) == "string" then
-			local snakeKey = k:gsub("(%u)", "_%1"):lower()
+			local snakeKey = k:gsub("(%u)", "_%1"):lower():gsub("^_", "")
 			if snakeKey ~= k and args[snakeKey] == nil then
 				args[snakeKey] = v
 			end
@@ -4136,7 +4837,7 @@ local function normalizeTaskArgs(args)
 	local anyPath = args.target_path or args.script_path or args.instance_path
 		or args.target_part or args.part_path or args.path
 		or args.target or args.instance or args.part or args.object_path
-		or (type(args.script) == "string" and (args.script:find("%.") or args.script:find("/"))) and args.script
+		or (type(args.script) == "string" and not args.script:find("%(") and not args.script:find("\n") and (args.script:find("%.") or args.script:find("/"))) and args.script
 
 	if anyPath and type(anyPath) == "string" then
 		local cleanPath = anyPath:match("^%s*(.-)%s*$")
@@ -4213,10 +4914,11 @@ local function normalizeTaskArgs(args)
 		if not args.key_code or args.key_code == "" then args.key_code = anyKey end
 		if not args.key or args.key == "" then args.key = anyKey end
 	end
-	local anyText = args.text or args.message or args.msg
+	local anyText = args.text or args.message_text or args.message or args.msg
 	if anyText and type(anyText) == "string" then
 		if not args.text or args.text == "" then args.text = anyText end
 		if not args.message or args.message == "" then args.message = anyText end
+		if not args.message_text or args.message_text == "" then args.message_text = anyText end
 	end
 
 	return args
@@ -4291,10 +4993,27 @@ local function runStreamWorker()
 	STREAM_LAST_PONG = tick()
 
 	local lastPing = tick()
+	local pollFailCount = 0
 	while STREAM_ACTIVE and IS_ALIVE and G_GET("MCP_INSTANCE_ID") == SCRIPT_INSTANCE_ID do
-		local tsk = streamPoll(20000)
+		local tsk, pollErr = streamPoll(20000)
 		if not IS_ALIVE or G_GET("MCP_INSTANCE_ID") ~= SCRIPT_INSTANCE_ID then
 			break
+		end
+		if pollErr == "unregistered" then
+			print("[MCP] Server restarted -- re-registering Stream worker")
+			discoverPort()
+			streamRegister()
+			pollFailCount = 0
+		elseif pollErr then
+			pollFailCount = pollFailCount + 1
+			discoverPort()
+			if pollFailCount >= 3 then
+				streamRegister()
+				pollFailCount = 0
+			end
+			task.wait(RECONNECT_DELAY)
+		else
+			pollFailCount = 0
 		end
 		if tsk then
 			local resultData = dispatchTask(tsk)
@@ -4335,14 +5054,15 @@ while IS_ALIVE and G_GET("MCP_INSTANCE_ID") == SCRIPT_INSTANCE_ID do
 			local reason = (not pok) and tostring(connOk) or tostring(connErr)
 			print("[MCP] Connect failed: " .. reason .. " (retry in " .. currentBackoff .. "s)")
 
-			-- In auto mode, fall back to Stream rather than retrying WebSocket forever.
-			if transportMode == "auto" and currentBackoff >= MAX_BACKOFF then
+			local wsUnsupported = reason:find("No WebSocket support", 1, true) or reason:find("WebSocket has no OnMessage", 1, true)
+			if transportMode == "auto" and (wsUnsupported or currentBackoff >= MAX_BACKOFF) then
 				print("[MCP] WebSocket unavailable -- switching to Stream transport")
 				runStreamWorker()
 				return
 			end
 
 			task.wait(currentBackoff)
+			discoverPort()
 			currentBackoff = math.min(MAX_BACKOFF, currentBackoff * 2)
 		end
 	end

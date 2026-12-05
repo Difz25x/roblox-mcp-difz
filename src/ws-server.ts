@@ -10,12 +10,13 @@ function enumWindows() {
     try { return require('./process-manager').enumRobloxWindows(); } catch { return []; }
 }
 
-function matchRobloxPid(placeName: string, placeId?: string|number): number|undefined {
+function matchRobloxPid(placeName: string, placeId?: string|number, claimedPids?: Set<number>): number|undefined {
     let procMgr: any;
     try { procMgr = require('./process-manager'); } catch { return undefined; }
 
     const name = (placeName || '').toLowerCase();
     const idStr = placeId ? String(placeId) : '';
+    const isUnclaimed = (pid: number) => !claimedPids || !claimedPids.has(pid);
 
     // 1. Try window title match first
     try {
@@ -27,7 +28,9 @@ function matchRobloxPid(placeName: string, placeId?: string|number): number|unde
                 if (idStr && t.includes(idStr)) return w.pid;
                 if (name && t.includes(name)) return w.pid;
             }
-            if (wins[0]?.pid) return wins[0].pid;
+            const freeWin = wins.find((w: any) => w.pid && isUnclaimed(w.pid));
+            if (freeWin?.pid) return freeWin.pid;
+            if (wins.length === 1 && wins[0]?.pid) return wins[0].pid;
         }
     } catch {}
 
@@ -43,7 +46,8 @@ function matchRobloxPid(placeName: string, placeId?: string|number): number|unde
                 if (idStr && t.includes(idStr)) return p.pid;
                 if (name && t.includes(name)) return p.pid;
             }
-            return procs[0].pid;
+            const freeProc = procs.find((p: any) => p.pid && isUnclaimed(p.pid));
+            if (freeProc?.pid) return freeProc.pid;
         }
     } catch {}
 
@@ -91,12 +95,20 @@ class WsServer {
                 }
             };
 
-            const finalizeReg = (pid?: number, name?: string, jobId?: string, placeId?: number, playerName?: string) => {
+            const claimedPids = (excludeWorker?: string): Set<number> => {
+                const s = new Set<number>();
+                for (const [pid, wid] of this.pidMap.entries()) {
+                    if (wid !== excludeWorker) s.add(pid);
+                }
+                return s;
+            };
+
+            const finalizeReg = (pid?: number, name?: string, jobId?: string, placeId?: number, playerName?: string, explicitPid: boolean = false) => {
                 const info = this.workers.get(workerId!);
                 if (!info || info.ws !== ws) return;
 
-                if (!pid) {
-                    pid = matchRobloxPid(name || info.placeName || '', placeId ?? info.placeId);
+                if (!pid && !info.pid) {
+                    pid = matchRobloxPid(name || info.placeName || '', placeId ?? info.placeId, claimedPids(workerId!));
                 }
 
                 info.pid = pid ?? info.pid;
@@ -109,15 +121,22 @@ class WsServer {
                     const stale = this.pidMap.get(info.pid);
                     if (stale && stale !== workerId) {
                         const s = this.workers.get(stale);
-                        if (s) {
+                        if (s && (explicitPid || s.ws.readyState !== WebSocket.OPEN)) {
                             this.workers.delete(stale);
                             this.sessions.unregister(stale);
                             if (s.ws !== ws) {
                                 try { s.ws.close(); } catch {}
                             }
+                            this.pidMap.set(info.pid, workerId!);
+                        } else if (!s) {
+                            this.pidMap.set(info.pid, workerId!);
+                        } else {
+                            // Heuristic PID collision with another live worker; do not kick sibling.
+                            info.pid = undefined;
                         }
+                    } else {
+                        this.pidMap.set(info.pid, workerId!);
                     }
-                    this.pidMap.set(info.pid, workerId!);
                 }
 
                 const displayName = playerName || (info.placeName ? `${info.placeName} (${workerId})` : 'RobloxPlayerBeta');
@@ -156,8 +175,9 @@ class WsServer {
                         }
 
                         let targetPid = typeof msg.pid === 'number' && msg.pid > 0 ? msg.pid : undefined;
+                        const explicitPid = targetPid !== undefined;
                         if (!targetPid) {
-                            targetPid = matchRobloxPid(msg.placeName || '', msg.placeId);
+                            targetPid = matchRobloxPid(msg.placeName || '', msg.placeId, claimedPids(workerId!));
                         }
 
                         this.workers.set(workerId, {
@@ -171,7 +191,7 @@ class WsServer {
                         });
 
                         // Register immediately in sessions and notify client
-                        finalizeReg(targetPid, msg.placeName, msg.jobId, msg.placeId, msg.username);
+                        finalizeReg(targetPid, msg.placeName, msg.jobId, msg.placeId, msg.username, explicitPid);
 
                         // Also send probe to enrich metadata in the background
                         const identId = `ident_${Date.now()}_${Math.random().toString(36).slice(2,8)}`;
@@ -184,7 +204,7 @@ class WsServer {
                             const info = this.workers.get(workerId);
                             if (info && info.ws === ws) {
                                 const m = msg.data.metadata;
-                                finalizeReg(matchRobloxPid(m.Name, m.PlaceId), m.Name, m.JobId, m.PlaceId, info.username);
+                                finalizeReg(info.pid || matchRobloxPid(m.Name, m.PlaceId, claimedPids(workerId)), m.Name, m.JobId, m.PlaceId, info.username, false);
                             }
                         }
                         if (msg.id) this.queue.resolveTask(msg.id, msg.data, msg.error);
@@ -215,12 +235,17 @@ class WsServer {
                             workerId: task.targetWorkerId,
                             pid: task.targetPid ?? info.pid,
                         });
-                        return;
                     }
+                    return;
                 }
                 if (task.targetPid) {
                     const wid = this.pidMap.get(Number(task.targetPid));
-                    if (!wid) return console.log(`[WS] No worker for PID ${task.targetPid}`);
+                    if (!wid) {
+                        const sess = this.sessions.getByPid ? this.sessions.getByPid(task.targetPid) : null;
+                        if (sess && sess.transport === 'stream') return;
+                        console.log(`[WS] No worker for PID ${task.targetPid}`);
+                        return;
+                    }
                     const info = this.workers.get(wid);
                     if (info) this._safeSend(info.ws, { type: 'task', id: task.id, tool: task.type, args: task.args, timestamp: task.timestamp, pid: task.targetPid, workerId: wid });
                 } else {

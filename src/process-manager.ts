@@ -653,11 +653,11 @@ Write-Output "FRAMES_OK:$outFolder"
             return { error: "Failed to record video frames." };
         }
 
-        let hasFfmpeg = true;
-        try { spawnSync("ffmpeg", ["-version"], { stdio: 'ignore', windowsHide: true }); } catch { hasFfmpeg = false; }
+        const ffCheck = spawnSync("ffmpeg", ["-version"], { stdio: 'ignore', windowsHide: true });
+        const hasFfmpeg = !ffCheck.error && ffCheck.status === 0;
 
         if (hasFfmpeg) {
-            spawnSync("ffmpeg", [
+            const encRes = spawnSync("ffmpeg", [
                 "-y",
                 "-framerate", String(targetFps),
                 "-i", path.join(frameFolder, "frame_%04d.jpg"),
@@ -667,6 +667,9 @@ Write-Output "FRAMES_OK:$outFolder"
                 "-pix_fmt", "yuv420p",
                 outFile
             ], { stdio: 'ignore', windowsHide: true });
+            if (encRes.error || encRes.status !== 0 || !fs.existsSync(outFile)) {
+                return { pid: targetPid, filePath: frameFolder, error: "ffmpeg failed to encode video. Saved raw frames to folder." };
+            }
             try { fs.rmSync(frameFolder, { recursive: true, force: true }); } catch { }
             return { pid: targetPid, filePath: outFile };
         } else {

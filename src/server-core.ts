@@ -14,8 +14,21 @@ const { SessionManager: SessionManagerCls } = require('./session-manager');
 const { WsServer: WsServerCls } = require('./ws-server');
 const processManager = require('./process-manager');
 const { scanMcpSdk } = require('./sdk-scanner');
-const { stopAllDiscoveryServers } = require('./discovery-server');
+const { stopAllDiscoveryServers, getDiscoveryPort } = require('./discovery-server');
 const { getSkillContent, SKILL_TARGETS, installSkillToTargets } = require('./skill-installer');
+
+function getConfiguredPort(): number {
+    const envPort = parseInt(process.env.MCP_PORT!, 10);
+    if (!isNaN(envPort) && envPort > 0 && envPort <= 65535) return envPort;
+    try {
+        const cfgPath = path.join(os.homedir(), '.roblox-mcp', 'config.json');
+        if (fs.existsSync(cfgPath)) {
+            const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+            if (cfg.port && !isNaN(cfg.port) && cfg.port > 0 && cfg.port <= 65535) return cfg.port;
+        }
+    } catch {}
+    return 28429;
+}
 
 function getProxyManager(): any {
     try {
@@ -159,7 +172,7 @@ function createApp(opts?: CreateAppOptions): AppComponents {
                     content = content
                         .replace(/local HOST = G_GET\("MCP_HOST"\) or "127\.0\.0\.1"/, `local HOST = G_GET("MCP_HOST") or "${reqHost}"`)
                         .replace(/local PORT = G_GET\("MCP_PORT"\) or \d+/, `local PORT = G_GET("MCP_PORT") or ${isHttps ? 443 : 80}`)
-                        .replace(/-- Dynamic port discovery from fixed localhost discovery endpoint/, `-- Discovery skipped for proxy connection\nif true then return end`)
+                        .replace(/local SKIP_DISCOVERY = G_GET\("MCP_SKIP_DISCOVERY"\) or false/, `local SKIP_DISCOVERY = true`)
                         .replace(/local WS_URL = "ws:\/\/" \.\. HOST \.\. ":" \.\. PORT \.\. "\/ws"/, `local WS_URL = G_GET("MCP_WS_URL") or "${wsProto}://${reqHost}/ws"`)
                         .replace(/local STREAM_BASE = "http:\/\/" \.\. HOST \.\. ":" \.\. PORT/, `local STREAM_BASE = G_GET("MCP_STREAM_BASE") or "${proto}://${reqHost}"`)
                         .replace(/string\.format\('loadstring\(game:HttpGet\("http:\/\/%s:%d\/mcp\.lua"\)\)\(\)', HOST, PORT\)/, `string.format('loadstring(game:HttpGet("${proto}://${reqHost}/mcp.lua"))()')`);
@@ -270,7 +283,7 @@ function createApp(opts?: CreateAppOptions): AppComponents {
     const mcpHandler: RequestHandler = handleMcpMessage(mcp);
 
     app.get('/', (_req: Request, res: Response): void => {
-        const port = parseInt(process.env.MCP_PORT!, 10) || 28429;
+        const port = getConfiguredPort();
         const dashboardPath: string = path.join(PKG_DIR, 'public', 'dashboard.html');
         if (fs.existsSync(dashboardPath)) {
             let html: string = fs.readFileSync(dashboardPath, 'utf-8');
@@ -289,7 +302,7 @@ function createApp(opts?: CreateAppOptions): AppComponents {
     app.post('/mcp', mcpHandler);
 
     app.get('/type', (_req: Request, res: Response): void => {
-        const port = parseInt(process.env.MCP_PORT!, 10) || 28429;
+        const port = getConfiguredPort();
         const host = _req.hostname || 'localhost';
         res.json({
             server: 'roblox-difz',
@@ -304,7 +317,7 @@ function createApp(opts?: CreateAppOptions): AppComponents {
     });
 
     app.get('/api/transport', (_req: Request, res: Response): void => {
-        const port = parseInt(process.env.MCP_PORT!, 10) || 28429;
+        const port = getConfiguredPort();
         const host = _req.hostname || 'localhost';
         const counts = sessions.countByTransport ? sessions.countByTransport() : { ws: 0, stream: 0 };
         const activeTransport = counts.stream > 0 ? 'stream' : (counts.ws > 0 ? 'ws' : (transportMode === 'auto' ? 'ws' : transportMode));
@@ -346,7 +359,7 @@ function createApp(opts?: CreateAppOptions): AppComponents {
 
     app.post('/api/proxy/start', async (_req: Request, res: Response): Promise<void> => {
         try {
-            const port = parseInt(process.env.MCP_PORT!, 10) || 28429;
+            const port = getConfiguredPort();
             const { url } = await getProxyManager().startProxyTunnel(port);
             res.json({
                 success: true,
@@ -472,7 +485,11 @@ function createApp(opts?: CreateAppOptions): AppComponents {
         const timeoutMs = parseInt((req.query.timeout as string) || (req.body && req.body.timeout), 10) || 20000;
 
         if (workerId && sessions.touch) {
-            sessions.touch(workerId);
+            const known = sessions.touch(workerId);
+            if (!known) {
+                res.json({ success: true, task: null, status: 'unregistered' });
+                return;
+            }
         }
 
         try {
@@ -514,7 +531,7 @@ function createApp(opts?: CreateAppOptions): AppComponents {
         res.json({
             success: true,
             enabled: autoexecuteEnabled,
-            script: `loadstring(game:HttpGet("http://localhost:${parseInt(process.env.MCP_PORT!, 10) || 28429}/mcp.lua"))()`,
+            script: `loadstring(game:HttpGet("http://localhost:${getConfiguredPort()}/mcp.lua"))()`,
         });
     });
 
@@ -525,8 +542,8 @@ function createApp(opts?: CreateAppOptions): AppComponents {
     });
 
     app.get('/api/config/port', (_req: Request, res: Response): void => {
-        const port = parseInt(process.env.MCP_PORT!, 10) || 28429;
-        const discPort = 58295;
+        const port = getConfiguredPort();
+        const discPort = getDiscoveryPort();
         let savedPort: number | null = null;
         try {
             const cfgPath = path.join(os.homedir(), '.roblox-mcp', 'config.json');
@@ -606,6 +623,7 @@ function createApp(opts?: CreateAppOptions): AppComponents {
             else if (['read-file', 'write-file', 'delete-file', 'list-files', 'create-folder', 'load-custom-asset'].includes(n)) category = 'filesystem';
             else if (['create-instance', 'destroy-instance', 'clone-instance', 'read-properties', 'set-properties', 'inspect-property'].includes(n)) category = 'instances';
             else if (['list-roblox-processes', 'launch-roblox', 'open-roblox-game', 'take-screenshot', 'record-roblox-video', 'get-transport-status', 'set-transport-mode', 'set-autoexecute', 'get-metadata', 'get-console-logs'].includes(n)) category = 'server';
+            else if (['get-debug-history', 'list-debug-sessions', 'set-debug-mode', 'clear-debug-history', 'get-debug-status'].includes(n)) category = 'debug';
 
             return { ...t, category };
         });
@@ -714,6 +732,20 @@ function createApp(opts?: CreateAppOptions): AppComponents {
         res.json(result);
     });
 
+    app.post('/api/processes/kill', (req: Request, res: Response): void => {
+        const pid = parseInt(req.body?.pid, 10);
+        if (!Number.isInteger(pid) || pid <= 0) {
+            res.status(400).json({ success: false, error: 'Valid positive PID is required' });
+            return;
+        }
+        const killed = processManager.killProcess(pid);
+        if (killed && sessions.getByPid && sessions.unregister) {
+            const sess = sessions.getByPid(pid);
+            if (sess) sessions.unregister(sess.workerId);
+        }
+        res.json({ success: killed, pid, error: killed ? undefined : `Failed to close PID ${pid}` });
+    });
+
     app.post('/api/tools/execute', async (req: Request, res: Response): Promise<void> => {
         const { name, arguments: args } = req.body || {};
         if (!name) {
@@ -757,7 +789,7 @@ function createApp(opts?: CreateAppOptions): AppComponents {
         res.json({
             status: 'ok',
             uptime: process.uptime(),
-            port: parseInt(process.env.MCP_PORT!, 10) || 28429,
+            port: getConfiguredPort(),
             ...queue.getStats(),
             toolsRegistered: tools.count,
             wsConnections: wss.connectedCount,
@@ -783,7 +815,7 @@ function createApp(opts?: CreateAppOptions): AppComponents {
     }
 
     app.get('*', (_req: Request, res: Response): void => {
-        const port = parseInt(process.env.MCP_PORT!, 10) || 28429;
+        const port = getConfiguredPort();
         const dashboardPath: string = path.join(PKG_DIR, 'public', 'dashboard.html');
         if (fs.existsSync(dashboardPath)) {
             let html: string = fs.readFileSync(dashboardPath, 'utf-8');
